@@ -1,0 +1,45 @@
+import { webhookCallback } from 'grammy';
+import { BotEngine } from './bot/engine.js';
+import { loadConfig, secretValues } from './config.js';
+import { openDb } from './db.js';
+import { createHealthServer } from './health.js';
+import { logError, registerSecrets } from './log.js';
+import { migrate } from './migrations.js';
+import { OfflineProvider } from './providers/offline.js';
+import { OpenAiProvider } from './providers/openai.js';
+import { SiteAnalyzer } from './site/analyzer.js';
+import { SafeFetcher } from './site/safeFetch.js';
+import { createBot } from './telegram.js';
+
+async function main() {
+  const config = loadConfig();
+  registerSecrets(secretValues(config));
+  if (!config.TELEGRAM_BOT_TOKEN) throw new Error('TELEGRAM_BOT_TOKEN не задан.');
+  const db = await openDb(config.DATABASE_URL);
+  await migrate(db);
+
+  const llm = config.LLM_PROVIDER === 'openai'
+    ? new OpenAiProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
+    : new OfflineProvider();
+  const engine = new BotEngine({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD });
+  const bot = createBot(config.TELEGRAM_BOT_TOKEN, engine, db);
+
+  const webhookPath = config.TELEGRAM_WEBHOOK_URL && config.TELEGRAM_WEBHOOK_SECRET ? `/telegram/${config.TELEGRAM_WEBHOOK_SECRET}` : null;
+  const handler = webhookPath ? webhookCallback(bot, 'http', { secretToken: config.TELEGRAM_WEBHOOK_SECRET }) : null;
+  const server = createHealthServer(db, async (req, res) => {
+    if (handler && webhookPath && req.method === 'POST' && req.url === webhookPath) { await handler(req, res); return true; }
+    return false;
+  });
+  server.listen(config.PORT, () => console.log(JSON.stringify({ level: 'info', msg: 'listening', port: config.PORT, llm: llm.name, mode: webhookPath ? 'webhook' : 'polling' })));
+
+  await bot.init();
+  if (webhookPath) await bot.api.setWebhook(`${config.TELEGRAM_WEBHOOK_URL!.replace(/\/$/, '')}${webhookPath}`, { secret_token: config.TELEGRAM_WEBHOOK_SECRET });
+  else { await bot.api.deleteWebhook(); void bot.start({ drop_pending_updates: false }); }
+
+  const stop = async () => { await bot.stop().catch(() => undefined); server.close(); await db.close().catch(() => undefined); process.exit(0); };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  process.on('unhandledRejection', reason => { void logError(db, 'unhandledRejection', reason); });
+}
+
+main().catch(error => { console.error(JSON.stringify({ level: 'fatal', message: String(error instanceof Error ? error.message : error).slice(0, 300) })); process.exit(1); });

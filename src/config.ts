@@ -1,0 +1,33 @@
+import { z } from 'zod';
+
+const schema = z.object({
+  DATABASE_URL: z.string().min(1),
+  TELEGRAM_BOT_TOKEN: z.string().optional(),
+  TELEGRAM_WEBHOOK_URL: z.string().url().optional(),
+  TELEGRAM_WEBHOOK_SECRET: z.string().min(16).optional(),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  LLM_PROVIDER: z.enum(['offline', 'openai']).default('offline'),
+  OPENAI_API_KEY: z.string().optional(),
+  OPENAI_MODEL: z.string().default('gpt-4.1-mini'),
+  OPENAI_PRICE_IN_USD_PER_MTOK: z.coerce.number().nonnegative().default(0.4),
+  OPENAI_PRICE_OUT_USD_PER_MTOK: z.coerce.number().nonnegative().default(1.6),
+  GLOBAL_DAILY_COST_MICRO_USD: z.coerce.number().int().nonnegative().default(5_000_000),
+});
+export type Config = z.infer<typeof schema>;
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const emptyToUndefined = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v === '' ? undefined : v]));
+  const parsed = schema.safeParse(emptyToUndefined);
+  if (!parsed.success) {
+    // Печатаем только имена полей: значения могут быть секретами.
+    throw new Error('Некорректная конфигурация: ' + parsed.error.issues.map(i => i.path.join('.')).join(', '));
+  }
+  const config = parsed.data;
+  if (config.LLM_PROVIDER === 'openai' && !config.OPENAI_API_KEY) throw new Error('LLM_PROVIDER=openai требует OPENAI_API_KEY.');
+  return config;
+}
+
+export function secretValues(config: Config) {
+  return [config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_WEBHOOK_SECRET, config.OPENAI_API_KEY, config.DATABASE_URL]
+    .filter((value): value is string => Boolean(value && value.length >= 8));
+}

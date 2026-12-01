@@ -1,0 +1,365 @@
+import type { Db } from '../db.js';
+import { LimitError, fail, getLimits, reserve, settle } from '../costs.js';
+import { logError } from '../log.js';
+import { NICHES, findNiche, nicheAssumptions } from '../niches.js';
+import { SiteUnavailableError, type SiteAnalysis } from '../site/analyzer.js';
+import { parsePublicUrl, FetchBlockedError } from '../site/safeFetch.js';
+import type { Knowledge } from '../site/types.js';
+import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
+import { GOALS, knowledgeText, profileText } from './texts.js';
+
+export interface Incoming {
+  updateId: number; tgUserId: number; chatId: number; username?: string; firstName?: string;
+  text?: string; callback?: string;
+}
+export interface Button { text: string; data: string }
+export interface Reply { text: string; buttons?: Button[][] }
+export interface SiteAnalyzerPort {
+  readonly providerName: string;
+  estimateMicro(): number;
+  analyze(input: { rawUrl: string; company: string; niche: string; subniche: string }): Promise<SiteAnalysis>;
+}
+export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number }
+
+const ANALYSIS_STALE_MS = 120_000;
+const b = (step: string, action: string, text: string): Button => ({ text, data: `${step}|${action}` });
+const clean = (s: string, max: number) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max);
+
+const LOCKED: Record<string, { title: string; text: string }> = {
+  top: { title: '🔥 Топ-10 Reels', text: 'Раздел «Топ-10 Reels» пока недоступен. Он появится после подключения источника трендов (следующий этап). Мы не показываем тестовые данные вместо реальных.' },
+  create: { title: '✍️ Создать сценарий', text: 'Создание сценариев пока недоступно: оно появится вместе с подбором трендов. Профиль вашей компании уже сохранён и будет использован.' },
+  review: { title: '🎬 Разобрать Reels', text: 'Разбор Reels пока недоступен. Он появится после подключения транскрибации и анализа роликов (следующие этапы).' },
+  scripts: { title: '📚 Мои сценарии', text: 'Сценариев пока нет: создание сценариев появится на следующем этапе.' },
+};
+
+export class BotEngine {
+  private readonly queues = new Map<number, Promise<unknown>>();
+  constructor(private readonly deps: EngineDeps) {}
+
+  /** Обрабатывает одно обновление Telegram. Обновления одного пользователя выполняются строго по очереди. */
+  handle(e: Incoming): Promise<Reply[]> {
+    const prev = this.queues.get(e.tgUserId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(() => this.process(e));
+    this.queues.set(e.tgUserId, run);
+    void run.finally(() => { if (this.queues.get(e.tgUserId) === run) this.queues.delete(e.tgUserId); }).catch(() => undefined);
+    return run;
+  }
+
+  private async process(e: Incoming): Promise<Reply[]> {
+    const { db } = this.deps;
+    let userId: number | null = null;
+    try {
+      if ((await db.query('SELECT 1 FROM processed_updates WHERE update_id = $1', [e.updateId])).length) return [];
+      const user = await upsertUser(db, e);
+      userId = user.id;
+      const replies = await this.route(user, e);
+      await db.query('INSERT INTO processed_updates (update_id) VALUES ($1) ON CONFLICT DO NOTHING', [e.updateId]);
+      return replies;
+    } catch (error) {
+      await logError(db, 'bot.handle', error, { userId, details: { updateId: e.updateId } });
+      await db.query('INSERT INTO processed_updates (update_id) VALUES ($1) ON CONFLICT DO NOTHING', [e.updateId]).catch(() => undefined);
+      return [{ text: 'Что-то пошло не так. Ваши данные сохранены. Нажмите «Продолжить» — вернёмся к последнему шагу.', buttons: [[b('resume', 'go', '▶️ Продолжить')]] }];
+    }
+  }
+
+  private async route(user: User, e: Incoming): Promise<Reply[]> {
+    const { db } = this.deps;
+    const dialog = await getDialog(db, user.id);
+    const profile = await getProfile(db, user.id);
+    const text = e.text !== undefined ? clean(e.text, 2000) : undefined;
+
+    if (text !== undefined && /^\/(start|menu|help)(@\w+)?$/i.test(text)) {
+      if (profile.status === 'confirmed') return this.go(user, 'menu', {});
+      const fresh = !profile.niche && dialog.step === 'niche';
+      const intro = fresh
+        ? [{ text: 'Привет! Я ИИ-сценарист для строительства и производства. Каждый день буду находить успешные Reels в вашей нише и писать оригинальные сценарии под вашу компанию.\n\nСначала познакомимся с компанией — это займёт пару минут.' }]
+        : [{ text: 'С возвращением! Продолжим с того места, где остановились.' }];
+      if (dialog.step === 'analyzing') return [...intro, ...await this.analysisStatus(user, dialog)];
+      return [...intro, ...await this.render(user, dialog.step, dialog.data)];
+    }
+
+    if (e.callback !== undefined) {
+      const [step, action = ''] = e.callback.split('|');
+      if (step === 'resume') return this.render(user, dialog.step, dialog.data);
+      if (step !== dialog.step) {
+        return [{ text: 'Эта кнопка уже неактуальна.' }, ...await this.render(user, dialog.step, dialog.data)];
+      }
+      return this.onCallback(user, profile, dialog.data, step, action);
+    }
+    if (text === undefined || !text) return this.render(user, dialog.step, dialog.data);
+    return this.onText(user, profile, dialog.data, dialog.step, text);
+  }
+
+  // ---------- переходы ----------
+  private async go(user: User, step: string, data: Record<string, any>): Promise<Reply[]> {
+    await setDialog(this.deps.db, user.id, step, data);
+    return this.render(user, step, data);
+  }
+  /** Следующий шаг: либо возврат к экрану, откуда пользователь пришёл редактировать, либо обычное продолжение. */
+  private advance(user: User, data: Record<string, any>, next: string): Promise<Reply[]> {
+    const back = data.returnTo as string | undefined;
+    if (back) { const { returnTo: _drop, ...rest } = data; return this.go(user, back, rest); }
+    return this.go(user, next, {});
+  }
+
+  // ---------- отрисовка шагов ----------
+  async render(user: User, step: string, data: Record<string, any>): Promise<Reply[]> {
+    const profile = await getProfile(this.deps.db, user.id);
+    switch (step) {
+      case 'niche':
+        return [{ text: 'Шаг 1. В какой сфере работает ваша компания?', buttons: NICHES.map(n => [b('niche', `n:${n.id}`, n.title)]) }];
+      case 'subniche': {
+        const n = findNiche(profile.niche ?? undefined) ?? NICHES[0];
+        return [{ text: 'Уточните направление:', buttons: [...n.subs.map(s => [b('subniche', `s:${s.id}`, s.title)]), [b('subniche', 'custom', 'Другое…')]] }];
+      }
+      case 'subniche_custom': return [{ text: 'Напишите своё направление в одном-двух словах (например, «стальные лестницы»).' }];
+      case 'company': return [{ text: 'Шаг 2. Как называется ваша компания?' }];
+      case 'site':
+        return [{ text: 'Шаг 3. Пришлите ссылку на сайт — я изучу до 6 публичных страниц и сам соберу описание компании. Если сайта нет, нажмите «Нет сайта».', buttons: [[b('site', 'skip', 'Нет сайта')]] }];
+      case 'analyzing': return this.analysisStatus(user, { step, data });
+      case 'site_failed':
+        return [{ text: `Не удалось получить данные с сайта${profile.site_error ? `: ${profile.site_error}` : ''}\nМожно повторить, описать компанию вручную или продолжить без сайта.`,
+          buttons: [...(data.noRetry ? [] : [[b('site_failed', 'retry', '🔄 Повторить')]]), [b('site_failed', 'manual', '✍️ Описать вручную')], [b('site_failed', 'newurl', '🔗 Другая ссылка')]] }];
+      case 'manual':
+        return [{ text: 'Опишите компанию одним сообщением: чем занимаетесь, какие услуги или продукцию предлагаете, чем отличаетесь от других (хотя бы 2–3 предложения).' }];
+      case 'region':
+        return [{ text: 'Регион работы (необязательно), например «Москва и область».', buttons: [[b('region', 'skip', 'Пропустить')]] }];
+      case 'goals':
+        return [{ text: 'Какая главная цель контента? (необязательно)', buttons: [...Object.entries(GOALS).map(([k, v]) => [b('goals', `g:${k}`, v)]), [b('goals', 'skip', 'Пропустить')]] }];
+      case 'competitors':
+        return [{ text: 'Конкуренты (необязательно): пришлите ссылки на их Instagram/сайты или названия, каждого с новой строки.', buttons: [[b('competitors', 'skip', 'Пропустить')]] }];
+      case 'confirm': {
+        const confirmed = profile.status === 'confirmed';
+        const hasAssumptions = profile.knowledge.assumptions.length > 0;
+        return [{ text: profileText(profile) + (confirmed ? '' : '\n\nВсё верно?'), buttons: [
+          [b('confirm', 'ok', confirmed ? '⬅️ В меню' : '✅ Всё верно')],
+          [b('confirm', 'edit', '✏️ Изменить')],
+          ...(hasAssumptions ? [[b('confirm', 'drop', '🧹 Убрать предположения ИИ')]] : []),
+        ] }];
+      }
+      case 'edit':
+        return [{ text: 'Что изменить?', buttons: [
+          [b('edit', 'niche', 'Ниша'), b('edit', 'company', 'Название')],
+          [b('edit', 'site', 'Сайт'), b('edit', 'manual', 'Описание')],
+          [b('edit', 'region', 'Регион'), b('edit', 'goals', 'Цели')],
+          [b('edit', 'competitors', 'Конкуренты')],
+          [b('edit', 'back', '⬅️ Назад')],
+        ] }];
+      case 'menu': return this.menu();
+      case 'delete_confirm':
+        return [{ text: 'Удалить профиль компании и все ваши данные? Это необратимо.', buttons: [[b('delete_confirm', 'yes', '🗑 Да, удалить')], [b('delete_confirm', 'no', 'Отмена')]] }];
+      default: return this.go(user, 'niche', {});
+    }
+  }
+
+  private menu(): Reply[] {
+    const lock = (id: string) => b('menu', id, `${LOCKED[id].title} 🔒`);
+    return [{ text: 'Главное меню. Значком 🔒 отмечены разделы, которые появятся на следующих этапах.', buttons: [
+      [lock('top')], [lock('create')], [lock('review')],
+      [b('menu', 'competitors', '👥 Мои конкуренты')], [lock('scripts')],
+      [b('menu', 'company', '🏢 Моя компания')], [b('menu', 'sub', '💳 Подписка')], [b('menu', 'settings', '⚙️ Настройки')],
+    ] }];
+  }
+
+  // ---------- кнопки ----------
+  private async onCallback(user: User, profile: Profile, data: Record<string, any>, step: string, action: string): Promise<Reply[]> {
+    const { db } = this.deps;
+    switch (step) {
+      case 'niche': {
+        const id = action.replace(/^n:/, '');
+        if (!findNiche(id)) return this.render(user, 'niche', data);
+        await patchProfile(db, user.id, { niche: id, subniche: null });
+        return this.go(user, 'subniche', data);
+      }
+      case 'subniche': {
+        if (action === 'custom') return this.go(user, 'subniche_custom', data);
+        const id = action.replace(/^s:/, '');
+        if (!findNiche(profile.niche ?? undefined)?.subs.some(s => s.id === id)) return this.render(user, 'subniche', data);
+        await patchProfile(db, user.id, { subniche: id });
+        return this.advance(user, data, 'company');
+      }
+      case 'site':
+        if (action !== 'skip') return this.render(user, step, data);
+        await patchProfile(db, user.id, { website: null, site_status: 'skipped', site_error: null });
+        return profile.description || data.returnTo ? this.advance(user, data, 'manual') : this.go(user, 'manual', data);
+      case 'site_failed':
+        if (action === 'retry' && profile.website && !data.noRetry) return this.startAnalysis(user, profile, step, data, profile.website);
+        if (action === 'manual' || action === 'newurl') {
+          const { noRetry: _drop, ...rest } = data;
+          return this.go(user, action === 'manual' ? 'manual' : 'site', rest);
+        }
+        return this.render(user, step, data);
+      case 'region':
+        if (action === 'skip') await patchProfile(db, user.id, { region: null });
+        return this.advance(user, data, 'goals');
+      case 'goals':
+        if (action === 'skip') await patchProfile(db, user.id, { goals: null });
+        else if (action.startsWith('g:') && GOALS[action.slice(2)]) await patchProfile(db, user.id, { goals: GOALS[action.slice(2)] });
+        else return this.render(user, step, data);
+        return this.advance(user, data, 'competitors');
+      case 'competitors':
+        if (action === 'skip') await patchProfile(db, user.id, { competitors: [] });
+        return this.advance(user, data, 'confirm');
+      case 'confirm':
+        if (action === 'edit') return this.go(user, 'edit', {});
+        if (action === 'drop') {
+          await patchProfile(db, user.id, { knowledge: { ...profile.knowledge, assumptions: [] } });
+          return [{ text: 'Предположения ИИ убраны из профиля.' }, ...await this.go(user, 'confirm', {})];
+        }
+        if (action === 'ok') {
+          await patchProfile(db, user.id, { status: 'confirmed' });
+          return [{ text: profile.status === 'confirmed' ? '' : '🎉 Профиль сохранён. Он будет основой для всех сценариев.' }, ...await this.go(user, 'menu', {})].filter(r => r.text);
+        }
+        return this.render(user, step, data);
+      case 'edit': {
+        if (action === 'back') return this.go(user, 'confirm', {});
+        const target: Record<string, string> = { niche: 'niche', company: 'company', site: 'site', manual: 'manual', region: 'region', goals: 'goals', competitors: 'competitors' };
+        if (!target[action]) return this.render(user, step, data);
+        return this.go(user, target[action], { returnTo: 'confirm' });
+      }
+      case 'menu': return this.onMenu(user, profile, action);
+      case 'delete_confirm':
+        if (action === 'yes') {
+          await eraseUser(db, user.id);
+          return [{ text: 'Все ваши данные удалены. Если захотите вернуться, отправьте /start.' }];
+        }
+        return this.go(user, 'menu', {});
+      default: return this.render(user, step, data);
+    }
+  }
+
+  private async onMenu(user: User, profile: Profile, action: string): Promise<Reply[]> {
+    const { db } = this.deps;
+    const back: Button[][] = [[b('menu', 'home', '⬅️ В меню')]];
+    if (LOCKED[action]) return [{ text: LOCKED[action].text, buttons: back }];
+    switch (action) {
+      case 'home': return this.menu();
+      case 'company': return this.go(user, 'confirm', {});
+      case 'competitors': {
+        const list = profile.competitors.length ? profile.competitors.map(c => `• ${c}`).join('\n') : 'Список пока пуст.';
+        return [{ text: `👥 Мои конкуренты\n${list}\n\nАвтоматический мониторинг публикаций конкурентов пока недоступен — он появится после подключения источника данных.`,
+          buttons: [[b('menu', 'competitors_edit', '✏️ Изменить список')], ...back] }];
+      }
+      case 'competitors_edit': return this.go(user, 'competitors', { returnTo: 'menu' });
+      case 'sub': {
+        const limits = await getLimits(db, user.plan);
+        const [{ n }] = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = 'site_analysis' AND created_at >= date_trunc('day', now())", [user.id]);
+        return [{ text: `💳 Подписка\nТариф: ${user.plan === 'trial' ? 'пробный' : user.plan}\nОплата пока не подключена: платные тарифы появятся позже.\n\nЛимиты тарифа:\n• Анализов сайта в сутки: ${limits.site_analyses_per_day ?? '—'} (использовано сегодня: ${n})\n• Конкурентов в профиле: ${limits.competitors_max ?? '—'}\n• Сценариев в месяц: ${limits.scripts_per_month ?? '—'} (с этапа 2)\n• Разборов Reels в месяц: ${limits.reel_analyses_per_month ?? '—'} (с этапа 2)`, buttons: back }];
+      }
+      case 'settings':
+        return [{ text: '⚙️ Настройки', buttons: [[b('menu', 'redo', '🔁 Пройти онбординг заново')], [b('menu', 'delete', '🗑 Удалить мои данные')], ...back] }];
+      case 'redo':
+        await patchProfile(db, user.id, { status: 'draft' });
+        return this.go(user, 'niche', {});
+      case 'delete': return this.go(user, 'delete_confirm', {});
+      default: return this.menu();
+    }
+  }
+
+  // ---------- текст ----------
+  private async onText(user: User, profile: Profile, data: Record<string, any>, step: string, text: string): Promise<Reply[]> {
+    const { db } = this.deps;
+    switch (step) {
+      case 'subniche_custom':
+        if (text.length < 3) return [{ text: 'Слишком коротко. Напишите направление словами.' }];
+        await patchProfile(db, user.id, { subniche: `custom:${clean(text, 60)}` });
+        return this.advance(user, data, 'company');
+      case 'company':
+        if (text.length < 2) return [{ text: 'Название слишком короткое. Введите название компании.' }];
+        await patchProfile(db, user.id, { company_name: clean(text, 120) });
+        return this.advance(user, data, 'site');
+      case 'site': {
+        let url: string;
+        try {
+          url = parsePublicUrl(/^[a-z]+:\/\//i.test(text) ? text : `https://${text}`).href;
+        } catch (error) {
+          return [{ text: `${error instanceof FetchBlockedError ? error.message : 'Не похоже на адрес сайта.'} Пришлите ссылку вида example.ru или нажмите «Нет сайта».` }];
+        }
+        return this.startAnalysis(user, profile, 'site', data, url);
+      }
+      case 'site_failed': return this.render(user, step, data);
+      case 'manual': {
+        if (text.length < 15) return [{ text: 'Расскажите чуть подробнее (хотя бы одно-два предложения).' }];
+        const k = profile.knowledge;
+        const sub = profile.subniche ?? '';
+        const knowledge: Knowledge = {
+          ...k,
+          facts: [...k.facts.filter(f => f.source !== 'user'), { category: 'positioning', text: clean(text, 600), source: 'user' }],
+          assumptions: k.assumptions.length ? k.assumptions : nicheAssumptions(profile.niche ?? 'build', sub).map(a => ({ ...a })),
+        };
+        await patchProfile(db, user.id, { description: clean(text, 600), knowledge });
+        return this.advance(user, data, 'region');
+      }
+      case 'region':
+        await patchProfile(db, user.id, { region: clean(text, 100) });
+        return this.advance(user, data, 'goals');
+      case 'goals':
+        await patchProfile(db, user.id, { goals: clean(text, 100) });
+        return this.advance(user, data, 'competitors');
+      case 'competitors': {
+        const limits = await getLimits(db, user.plan);
+        const max = limits.competitors_max ?? 5;
+        const all = [...new Set(text.split(/[\n,;]+/).map(s => clean(s, 100)).filter(s => s.length >= 2))];
+        await patchProfile(db, user.id, { competitors: all.slice(0, max) });
+        const note = all.length > max ? [{ text: `Сохранил первых ${max}: столько позволяет ваш тариф.` }] : [];
+        return [...note, ...await this.advance(user, data, 'confirm')];
+      }
+      case 'analyzing': return this.analysisStatus(user, { step, data });
+      default: return [{ text: 'Выберите вариант кнопкой под сообщением.' }, ...await this.render(user, step, data)];
+    }
+  }
+
+  // ---------- анализ сайта ----------
+  private async analysisStatus(user: User, dialog: { step: string; data: Record<string, any> }): Promise<Reply[]> {
+    const started = Date.parse(dialog.data.analysisStartedAt ?? '');
+    const now = (this.deps.now ?? Date.now)();
+    if (Number.isFinite(started) && now - started < ANALYSIS_STALE_MS) return [{ text: '⏳ Анализ сайта ещё идёт. Подождите немного.' }];
+    // Прошлый анализ оборвался (перезапуск или сбой): разблокируем диалог.
+    await patchProfile(this.deps.db, user.id, { site_status: 'failed', site_error: 'предыдущий анализ не завершился' });
+    return this.go(user, 'site_failed', { returnTo: dialog.data.returnTo });
+  }
+
+  private async startAnalysis(user: User, profile: Profile, fromStep: string, data: Record<string, any>, url: string): Promise<Reply[]> {
+    const { db, analyzer } = this.deps;
+    const now = (this.deps.now ?? Date.now)();
+    // Атомарно занимаем шаг: второй одновременный запрос получит отказ.
+    if (!await casDialog(db, user.id, fromStep, 'analyzing', { ...data, analysisStartedAt: new Date(now).toISOString() })) {
+      return [{ text: '⏳ Анализ уже выполняется.' }];
+    }
+    await patchProfile(db, user.id, { website: url, site_status: 'running', site_error: null });
+    let ledgerId: number;
+    try {
+      ledgerId = await reserve(db, { userId: user.id, action: 'site_analysis', provider: analyzer.providerName, estimateMicro: analyzer.estimateMicro(), globalDailyCapMicro: this.deps.globalDailyCapMicro, meta: { url } });
+    } catch (error) {
+      await patchProfile(db, user.id, { site_status: 'failed', site_error: error instanceof LimitError ? error.userMessage : 'лимит' });
+      if (!(error instanceof LimitError)) throw error;
+      return this.go(user, 'site_failed', { ...data, noRetry: true });
+    }
+    try {
+      const result = await analyzer.analyze({ rawUrl: url, company: profile.company_name ?? '', niche: profile.niche ?? 'build', subniche: profile.subniche ?? '' });
+      await settle(db, ledgerId, result.costMicro, result.units);
+      const prev = (await getProfile(db, user.id)).knowledge;
+      const knowledge: Knowledge = {
+        facts: [...prev.facts.filter(f => f.source === 'user'), ...result.knowledge.facts],
+        assumptions: result.knowledge.assumptions,
+        sources: result.knowledge.sources,
+      };
+      await patchProfile(db, user.id, { knowledge, site_status: 'ok', site_error: null });
+      const summary = `Изучил страниц сайта: ${result.pagesRead}.\n\n${knowledgeText(knowledge)}\n\nВсё это можно будет проверить и исправить на экране подтверждения.`;
+      const rest = !profile.description && !knowledge.facts.length
+        ? await this.go(user, 'manual', data)
+        : await this.advance(user, data, 'region');
+      return [{ text: summary.length > 3900 ? summary.slice(0, 3890) + '…' : summary }, ...rest];
+    } catch (error) {
+      const cost = (error as { costMicro?: number }).costMicro ?? 0;
+      await fail(db, ledgerId, cost);
+      if (error instanceof SiteUnavailableError) {
+        await patchProfile(db, user.id, { site_status: 'failed', site_error: error.message });
+      } else {
+        await logError(db, 'site.analyze', error, { userId: user.id, details: { url } });
+        await patchProfile(db, user.id, { site_status: 'failed', site_error: 'внутренняя ошибка анализа' });
+      }
+      return this.go(user, 'site_failed', data);
+    }
+  }
+}
