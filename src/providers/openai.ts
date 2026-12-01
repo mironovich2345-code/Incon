@@ -9,7 +9,8 @@ const replySchema = z.object({
 });
 
 export class ProviderError extends Error {
-  constructor(message: string, readonly costMicro = 0) { super(message); this.name = 'ProviderError'; }
+  /** uncertain: ответ не получен, провайдер мог списать оплату — расход нельзя считать нулевым. */
+  constructor(message: string, readonly costMicro = 0, readonly uncertain = false) { super(message); this.name = 'ProviderError'; }
 }
 
 export interface OpenAiOptions {
@@ -49,7 +50,7 @@ export class OpenAiProvider implements LlmProvider {
           messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: this.prompt(input) }],
         }),
       });
-    } catch { throw new ProviderError('OpenAI недоступен.', this.estimateMicro(input.pages)); /* резерв остаётся: ответ мог быть оплачен */ }
+    } catch { throw new ProviderError('OpenAI недоступен.', this.estimateMicro(input.pages), true); /* резерв остаётся: ответ мог быть оплачен */ }
     if (!res.ok) throw new ProviderError(`OpenAI: HTTP ${res.status}.`, res.status >= 500 ? this.estimateMicro(input.pages) : 0);
     const json = await res.json() as { choices?: { message?: { content?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
     const cost = Math.ceil((json.usage?.prompt_tokens ?? 0) * this.o.priceInPerMTokUsd + (json.usage?.completion_tokens ?? 0) * this.o.priceOutPerMTokUsd);

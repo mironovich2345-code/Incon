@@ -7,6 +7,10 @@ import { logError, registerSecrets } from './log.js';
 import { migrate } from './migrations.js';
 import { OfflineProvider } from './providers/offline.js';
 import { OpenAiProvider } from './providers/openai.js';
+import { OfflineScriptProvider } from './scripts/offline.js';
+import { OpenAiScriptProvider } from './scripts/openai.js';
+import { syntheticAllowed } from './app.js';
+import { syncPreliminary } from './scripts/library.js';
 import { SiteAnalyzer } from './site/analyzer.js';
 import { SafeFetcher } from './site/safeFetch.js';
 import { createBot, sendReplies } from './telegram.js';
@@ -21,8 +25,16 @@ async function main() {
   const llm = config.LLM_PROVIDER === 'openai'
     ? new OpenAiProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
     : new OfflineProvider();
-  const adapter = createAdapter({ mode: config.TRENDSEE_MODE, base: config.TRENDSEE_API_BASE, key: config.TRENDSEE_API_KEY });
-  const services = buildServices({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), adapter, trendsee: trendseeConfig(config), globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD });
+  await syncPreliminary(db);
+  const synthetic = syntheticAllowed(config);
+  // В рабочей среде mock Trendsee отключается: синтетические ролики обычным пользователям не показываются.
+  const trendsee = trendseeConfig(config);
+  if (trendsee.mode === 'mock' && !synthetic) { trendsee.mode = 'disabled'; console.warn(JSON.stringify({ level: 'warn', msg: 'TRENDSEE_MODE=mock отключён в production (ALLOW_SYNTHETIC=false)' })); }
+  const adapter = createAdapter({ mode: trendsee.mode, base: config.TRENDSEE_API_BASE, key: config.TRENDSEE_API_KEY });
+  const scriptProvider = config.LLM_PROVIDER === 'openai'
+    ? new OpenAiScriptProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_SCRIPT_MODEL ?? config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
+    : new OfflineScriptProvider();
+  const services = buildServices({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), adapter, trendsee, globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD, scriptProvider, syntheticAllowed: synthetic });
   const bot = createBot(config.TELEGRAM_BOT_TOKEN, services.engine, db);
   const scheduler = services.scheduler(async (chatId, replies) => { await sendReplies(bot, chatId, replies); });
 

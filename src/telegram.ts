@@ -27,11 +27,13 @@ export function createBot(token: string, engine: BotEngine, db: Db) {
 
   bot.on('callback_query:data', async ctx => {
     await ctx.answerCallbackQuery().catch(() => undefined);
+    void ctx.replyWithChatAction('typing').catch(() => undefined);
     const chatId = ctx.callbackQuery.message?.chat.id ?? ctx.from.id;
     const info = base({ update: ctx.update, from: ctx.from, chat: { id: chatId } });
     if (info) await send(ctx, await engine.handle({ ...info, callback: ctx.callbackQuery.data }));
   });
   bot.on('message:text', async ctx => {
+    void ctx.replyWithChatAction('typing').catch(() => undefined);
     const info = base(ctx);
     if (info) await send(ctx, await engine.handle({ ...info, text: ctx.message.text }));
   });

@@ -8,6 +8,9 @@ import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
 import { CompetitorService, parseInstagram } from '../trendsee/competitors.js';
+import { RATING_REASONS, ScriptService, type GenResult, type RefineArg } from '../scripts/service.js';
+import { actionButtons, fullReplies, overview, publication, scriptBody, teleprompter, tips } from '../scripts/render.js';
+import { DURATIONS, FORMATS, GOALS as SCRIPT_GOALS, STYLES, type DurationKey, type Format, type Goal, type Style } from '../scripts/types.js';
 import { DigestService, UNAVAILABLE_TEXT, moscow } from '../trendsee/digest.js';
 
 export interface Incoming {
@@ -21,16 +24,14 @@ export interface SiteAnalyzerPort {
   estimateMicro(): number;
   analyze(input: { rawUrl: string; company: string; niche: string; subniche: string }): Promise<SiteAnalysis>;
 }
-export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number; digest: DigestService; competitors: CompetitorService }
+export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number; digest: DigestService; competitors: CompetitorService; scripts: ScriptService }
 
 const ANALYSIS_STALE_MS = 120_000;
 const b = (step: string, action: string, text: string): Button => ({ text, data: `${step}|${action}` });
 const clean = (s: string, max: number) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max);
 
 const LOCKED: Record<string, { title: string; text: string }> = {
-  create: { title: '✍️ Создать сценарий', text: 'Создание сценариев пока недоступно: оно появится вместе с подбором трендов. Профиль вашей компании уже сохранён и будет использован.' },
   review: { title: '🎬 Разобрать Reels', text: 'Разбор Reels пока недоступен. Он появится после подключения транскрибации и анализа роликов (следующие этапы).' },
-  scripts: { title: '📚 Мои сценарии', text: 'Сценариев пока нет: создание сценариев появится на следующем этапе.' },
 };
 
 export class BotEngine {
@@ -83,6 +84,7 @@ export class BotEngine {
       const [step, action = ''] = e.callback.split('|');
       if (step === 'resume') return this.render(user, dialog.step, dialog.data);
       if (step === 'reel') return this.onReel(user, action);
+      if (step === 'scr') return this.onScript(user, action);
       if (step !== dialog.step) {
         return [{ text: 'Эта кнопка уже неактуальна.' }, ...await this.render(user, dialog.step, dialog.data)];
       }
@@ -148,6 +150,14 @@ export class BotEngine {
           [b('edit', 'back', '⬅️ Назад')],
         ] }];
       case 'menu': return this.menu();
+      case 'create':
+        return [{ text: 'Как создать сценарий? Настройки необязательны: по умолчанию сценарий создаётся сразу.', buttons: [
+          [b('create', 'trend', '🔥 На основе тренда')], [b('create', 'comp', '👥 На основе конкурента')], [b('create', 'idea', '💡 На свою тему')],
+          [b('create', 'sset', '⚙️ Настройки сценария')], [b('create', 'home', '⬅️ В меню')]] }];
+      case 'idea':
+        return [{ text: 'Напишите идею своими словами, например: «Хочу рассказать, почему нельзя экономить на фундаменте». Данные о компании я возьму из профиля.', buttons: [[b('idea', 'cancel', 'Отмена')]] }];
+      case 'sset': return this.settingsScript(user);
+      case 'scripts': return this.scriptsList(user);
       case 'comp': return this.compList(user);
       case 'comp_add':
         return [{ text: 'Пришлите ссылку на публичный Instagram-аккаунт конкурента (instagram.com/имя или @имя).', buttons: [[b('comp_add', 'cancel', 'Отмена')]] }];
@@ -165,8 +175,8 @@ export class BotEngine {
   private menu(): Reply[] {
     const lock = (id: string) => b('menu', id, `${LOCKED[id].title} 🔒`);
     return [{ text: 'Главное меню. Значком 🔒 отмечены разделы, которые появятся на следующих этапах.', buttons: [
-      [b('menu', 'top', '🔥 Топ-10 Reels')], [lock('create')], [lock('review')],
-      [b('menu', 'competitors', '👥 Мои конкуренты')], [lock('scripts')],
+      [b('menu', 'top', '🔥 Топ-10 Reels')], [b('menu', 'create', '✍️ Создать сценарий')], [lock('review')],
+      [b('menu', 'competitors', '👥 Мои конкуренты')], [b('menu', 'scripts', '📚 Мои сценарии')],
       [b('menu', 'company', '🏢 Моя компания')], [b('menu', 'sub', '💳 Подписка')], [b('menu', 'settings', '⚙️ Настройки')],
     ] }];
   }
@@ -232,6 +242,26 @@ export class BotEngine {
         return this.go(user, target[action], { returnTo: 'confirm' });
       }
       case 'menu': return this.onMenu(user, profile, action);
+      case 'create':
+        if (action === 'home') return this.go(user, 'menu', {});
+        if (action === 'idea') return this.go(user, 'idea', {});
+        if (action === 'sset') return this.go(user, 'sset', {});
+        if (action === 'comp') return [{ text: 'Выберите аккаунт, откройте его лучшие публикации и нажмите «Создать сценарий на основе ролика».' }, ...await this.go(user, 'comp', {})];
+        if (action === 'trend') return [{ text: 'Нажмите «Создать сценарий на основе ролика» под подходящим роликом.' }, ...await this.openTop(user, profile), ...await this.go(user, 'menu', {})];
+        return this.render(user, step, data);
+      case 'idea': return this.go(user, 'create', {});
+      case 'sset': {
+        if (action === 'home') return this.go(user, 'create', {});
+        const [k, v] = action.split(':');
+        try {
+          if (k === 'd' && v in DURATIONS) await this.deps.scripts.setSettings(user.id, { duration: v as DurationKey });
+          else if (k === 'g' && (v === 'auto' || v in SCRIPT_GOALS)) await this.deps.scripts.setSettings(user.id, { goal: v === 'auto' ? null : v as Goal });
+          else if (k === 'f' && v in FORMATS) await this.deps.scripts.setSettings(user.id, { format: v as Format });
+          else if (k === 's' && v in STYLES) await this.deps.scripts.setSettings(user.id, { style: v as Style });
+        } catch { /* неизвестное значение игнорируется */ }
+        return this.go(user, 'sset', {});
+      }
+      case 'scripts': return this.go(user, 'menu', {});
       case 'comp': {
         if (action === 'home') return this.go(user, 'menu', {});
         if (action === 'add') return this.go(user, 'comp_add', {});
@@ -286,6 +316,8 @@ export class BotEngine {
       case 'company': return this.go(user, 'confirm', {});
       case 'top': return [...await this.openTop(user, profile), ...this.menu()];
       case 'competitors': return this.go(user, 'comp', {});
+      case 'create': return this.go(user, 'create', {});
+      case 'scripts': return this.go(user, 'scripts', {});
       case 'sub': {
         const limits = await getLimits(db, user.plan);
         const [{ n }] = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = 'site_analysis' AND created_at >= date_trunc('day', now())", [user.id]);
@@ -345,6 +377,12 @@ export class BotEngine {
         const note = all.length > max ? [{ text: `Сохранил первых ${max}: столько позволяет ваш тариф.` }] : [];
         return [...note, ...await this.advance(user, data, 'confirm')];
       }
+      case 'idea': {
+        const res = await this.deps.scripts.generate(user, { kind: 'idea', idea: text });
+        if (res.kind === 'input') return [{ text: res.message }];
+        await setDialog(db, user.id, 'menu', {});
+        return this.scriptResult(res);
+      }
       case 'comp_add': {
         const res = await this.deps.competitors.add(user, text);
         if (!res.ok) return [{ text: res.message }];
@@ -362,6 +400,7 @@ export class BotEngine {
 
   // ---------- тренды, конкуренты, настройки ----------
   private async openTop(user: User, profile: Profile): Promise<Reply[]> {
+    if (await this.deps.digest.hasToday(user.id)) return this.deps.digest.current(user.id, profile, 'manual');
     try {
       const id = await reserve(this.deps.db, { userId: user.id, action: 'top_reels_view', provider: 'trendsee', estimateMicro: 0, globalDailyCapMicro: this.deps.globalDailyCapMicro });
       await settle(this.deps.db, id, 0);
@@ -412,23 +451,85 @@ export class BotEngine {
   private async onReel(user: User, action: string): Promise<Reply[]> {
     const m = /^mk:(\d+)$/.exec(action);
     if (!m) return [{ text: 'Кнопка недействительна.' }];
-    const { db, digest } = this.deps;
+    const { db, digest, scripts } = this.deps;
     const id = Number(m[1]);
-    // Передать можно только ролик, который этому пользователю показывали (подборка или аккаунт из его списка).
-    const [post] = await db.query<{ id: number; account: string | null; shown: boolean; competitor: boolean }>(
-      `SELECT p.id::int AS id, p.account,
-         EXISTS (SELECT 1 FROM digest_items d WHERE d.user_id = $1 AND d.post_id = p.id) AS shown,
-         EXISTS (SELECT 1 FROM competitors c WHERE c.user_id = $1 AND c.username = p.account) AS competitor
+    const [post] = await db.query<{ shown: boolean; competitor: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM digest_items d WHERE d.user_id = $1 AND d.post_id = p.id) AS shown,
+              EXISTS (SELECT 1 FROM competitors c WHERE c.user_id = $1 AND c.username = p.account) AS competitor
        FROM trend_posts p WHERE p.id = $2`, [user.id, id]);
     if (!post || !(post.shown || post.competitor)) return [{ text: 'Этот ролик недоступен для вашего профиля.' }];
     const profile = await getProfile(db, user.id);
     const [full] = await digest.trends.postsByIds([id]);
-    await db.query(
-      `INSERT INTO script_requests (user_id, post_id, source, context) VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT (user_id, post_id) DO NOTHING`,
-      [user.id, id, post.competitor && !post.shown ? 'competitor' : 'trend', JSON.stringify({
-        company: profile.company_name, niche: profile.niche, subniche: profile.subniche, goals: profile.goals,
-        services: profile.knowledge.facts.filter(f => f.category === 'services').map(f => f.text).slice(0, 8), post: full })]);
-    return [{ text: '✍️ Ролик сохранён вместе с контекстом вашей компании. Генерация сценариев появится на следующем этапе (RS-03) — сейчас сценарий создать нельзя. Как только модуль будет подключён, этот ролик будет первым в очереди.' }];
+    const kind = post.competitor && !post.shown ? 'competitor' : 'trend';
+    await db.query(`INSERT INTO script_requests (user_id, post_id, source, context) VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT (user_id, post_id) DO NOTHING`,
+      [user.id, id, kind, JSON.stringify({ company: profile.company_name, niche: profile.niche, subniche: profile.subniche, goals: profile.goals, post: full })]);
+    return this.scriptResult(await scripts.generate(user, { kind, postId: id }));
+  }
+
+  private scriptResult(res: GenResult): Reply[] {
+    if (res.kind !== 'ok') return [{ text: res.message, buttons: res.kind === 'limit' ? [[b('menu', 'home', '🏠 В меню')]] : undefined }];
+    return fullReplies(res.doc, res.scriptId, { synthetic: res.synthetic, version: res.version, free: res.free, reused: res.reused });
+  }
+
+  private async onScript(user: User, action: string): Promise<Reply[]> {
+    const m = /^(\w+):(\d+)(?::([\w-]+))?$/.exec(action);
+    if (!m) return [{ text: 'Кнопка недействительна.' }];
+    const [, act, idS, arg] = m; const id = Number(idS);
+    const { scripts } = this.deps;
+    const cur = await scripts.get(user.id, id);
+    if (!cur) return [{ text: 'Сценарий не найден.' }];
+    const o = { synthetic: cur.synthetic, version: cur.version };
+    const back = (r: GenResult, only?: 'hook' | 'body'): Reply[] => {
+      if (r.kind !== 'ok') return this.scriptResult(r);
+      const ov = { synthetic: r.synthetic, version: r.version };
+      if (only === 'hook') return [{ text: `🎣 Новый хук (версия ${r.version}); остальной текст не менялся:\n${r.doc.hook}`, buttons: actionButtons(id) }];
+      if (only === 'body') return [{ text: overview(r.doc, ov) }, { text: scriptBody(r.doc) }, { text: tips(r.doc), buttons: actionButtons(id) }];
+      return fullReplies(r.doc, r.scriptId, ov);
+    };
+    switch (act) {
+      case 'open': return fullReplies(cur.doc, id, o);
+      case 'menu': return this.go(user, 'menu', {});
+      case 'copy': return [{ text: teleprompter(cur.doc) }, { text: 'Текст выше — сплошной, для телесуфлёра. Нажмите и удерживайте его, чтобы скопировать.', buttons: actionButtons(id) }];
+      case 'pub': return [{ text: publication(cur.doc), buttons: actionButtons(id) }];
+      case 'save': await scripts.setSaved(user.id, id, true); return [{ text: '💾 Сохранено в разделе «Мои сценарии».', buttons: actionButtons(id) }];
+      case 'rate': return [{ text: 'Как вам сценарий?', buttons: [...Object.entries(RATING_REASONS).map(([k, v]) => [{ text: v, data: `scr|rt:${id}:${k}` }]), [{ text: '⬅️ Назад', data: `scr|open:${id}` }]] }];
+      case 'rt': {
+        const ok = arg ? await scripts.rate(user.id, id, arg) : false;
+        return [{ text: ok ? 'Спасибо, оценка сохранена. Она помогает улучшать формулы; автоматического обучения и платного анализа оценок нет.' : 'Не удалось сохранить оценку.', buttons: actionButtons(id) }];
+      }
+      case 'vers': {
+        const v = await scripts.versions(user.id, id);
+        return [{ text: `🕘 Версии сценария (текущая — ${cur.version}). Старые версии не удаляются.`, buttons: [...v.map(x => [{ text: `${x.n === cur.version ? '✓ ' : ''}№${x.n} · ${({ generate: 'первая', variant: 'другой вариант', hook: 'новый хук', simpler: 'проще', selling: 'продающий', duration: 'длительность' } as Record<string, string>)[x.kind] ?? x.kind}`, data: `scr|rs:${id}:${x.n}` }]), [{ text: '⬅️ Назад', data: `scr|open:${id}` }]] }];
+      }
+      case 'rs': { if (arg && await scripts.restore(user.id, id, Number(arg))) { const s = await scripts.get(user.id, id); if (s) return fullReplies(s.doc, id, { synthetic: s.synthetic, version: s.version }); } return [{ text: 'Версия не найдена.' }]; }
+      case 'dur': return [{ text: 'Какая длительность?', buttons: [Object.keys(DURATIONS).map(k => ({ text: `${k.replace('-', '–')} с`, data: `scr|dr:${id}:${k}` })), [{ text: '⬅️ Назад', data: `scr|open:${id}` }]] }];
+      case 'dr': return arg && arg in DURATIONS ? back(await scripts.refine(user, id, { kind: 'duration', duration: arg as DurationKey })) : [{ text: 'Кнопка недействительна.' }];
+      case 'hook': return back(await scripts.refine(user, id, { kind: 'hook' }), 'hook');
+      case 'simp': return back(await scripts.refine(user, id, { kind: 'simpler' } as RefineArg), 'body');
+      case 'sell': return back(await scripts.refine(user, id, { kind: 'selling' } as RefineArg), 'body');
+      case 'var': return back(await scripts.refine(user, id, { kind: 'variant' }));
+      default: return [{ text: 'Кнопка недействительна.' }];
+    }
+  }
+
+  private async scriptsList(user: User): Promise<Reply[]> {
+    const rows = await this.deps.scripts.list(user.id);
+    if (!rows.length) return [{ text: '📚 Мои сценарии\nПока пусто. Создайте первый сценарий — он появится здесь.', buttons: [[b('scripts', 'home', '⬅️ В меню')]] }];
+    return [{ text: '📚 Мои сценарии (сохранённые сверху, затем недавние). Расширенная история и поиск появятся позже.', buttons: [
+      ...rows.map(r => [{ text: `${r.saved ? '💾 ' : ''}${r.synthetic ? '🧪 ' : ''}${(r.title ?? r.topic).slice(0, 48)}`, data: `scr|open:${r.id}` }]), [b('scripts', 'home', '⬅️ В меню')]] }];
+  }
+
+  private async settingsScript(user: User): Promise<Reply[]> {
+    const s = await this.deps.scripts.getSettings(user.id);
+    const mark = (on: boolean, t: string) => `${on ? '✓ ' : ''}${t}`;
+    const row = <T extends string>(k: string, entries: [T, string][], cur: T | null) => entries.map(([v, t]) => b('sset', `${k}:${v}`, mark(cur === v, t)));
+    return [{ text: `⚙️ Настройки сценария (необязательно)\nДлительность: ${s.duration.replace('-', '–')} с · Цель: ${s.goal ? SCRIPT_GOALS[s.goal] : 'из профиля'} · Формат: ${FORMATS[s.format]} · Стиль: ${STYLES[s.style]}`, buttons: [
+      row('d', (Object.keys(DURATIONS) as DurationKey[]).map(k => [k, k.replace('-', '–')]), s.duration),
+      [...row('g', [['auto', 'Из профиля']], s.goal ?? 'auto' as never)],
+      row('g', (Object.entries(SCRIPT_GOALS) as [Goal, string][]).slice(0, 3), s.goal), row('g', (Object.entries(SCRIPT_GOALS) as [Goal, string][]).slice(3), s.goal),
+      row('f', (Object.entries(FORMATS) as [Format, string][]).slice(0, 3), s.format), row('f', (Object.entries(FORMATS) as [Format, string][]).slice(3), s.format),
+      row('s', (Object.entries(STYLES) as [Style, string][]).slice(0, 3), s.style), row('s', (Object.entries(STYLES) as [Style, string][]).slice(3), s.style),
+      [b('sset', 'home', '⬅️ Назад')]] }];
   }
 
   // ---------- анализ сайта ----------

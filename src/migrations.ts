@@ -195,6 +195,92 @@ CREATE TABLE script_requests (
 UPDATE plan_limits SET value = 5 WHERE key = 'competitors_max';
 `,
   },
+  {
+    id: 4,
+    sql: `
+ALTER TABLE user_settings ADD COLUMN script_duration text NOT NULL DEFAULT '45-60';
+ALTER TABLE user_settings ADD COLUMN script_goal text;
+ALTER TABLE user_settings ADD COLUMN script_format text NOT NULL DEFAULT 'talking';
+ALTER TABLE user_settings ADD COLUMN script_style text NOT NULL DEFAULT 'casual';
+CREATE TABLE script_formulas (
+  id text NOT NULL,
+  version text NOT NULL,
+  status text NOT NULL,
+  source text NOT NULL,
+  data jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (id, version)
+);
+CREATE TABLE formula_audit (
+  id bigserial PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now(),
+  actor text NOT NULL,
+  action text NOT NULL,
+  formula_id text,
+  version text,
+  detail jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE TABLE scripts (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  post_id bigint REFERENCES trend_posts(id),
+  topic text NOT NULL,
+  source jsonb NOT NULL DEFAULT '{}'::jsonb,
+  settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  formula_id text NOT NULL,
+  formula_version text NOT NULL,
+  current_version integer NOT NULL DEFAULT 1,
+  used_formulas jsonb NOT NULL DEFAULT '[]'::jsonb,
+  saved boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX scripts_user ON scripts (user_id, created_at DESC);
+CREATE TABLE script_versions (
+  id bigserial PRIMARY KEY,
+  script_id bigint NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
+  n integer NOT NULL,
+  kind text NOT NULL,
+  content jsonb NOT NULL,
+  provider text NOT NULL,
+  model text NOT NULL,
+  prompt_version text NOT NULL,
+  synthetic boolean NOT NULL DEFAULT false,
+  cost_micro bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (script_id, n)
+);
+CREATE TABLE script_jobs (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_key text NOT NULL,
+  status text NOT NULL DEFAULT 'running',
+  script_id bigint,
+  ledger_id bigint,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz,
+  UNIQUE (user_id, request_key)
+);
+CREATE TABLE script_feedback (
+  id bigserial PRIMARY KEY,
+  script_id bigint NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason text NOT NULL,
+  formula_id text NOT NULL,
+  formula_version text NOT NULL,
+  prompt_version text NOT NULL,
+  model text NOT NULL,
+  synthetic boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (script_id, version, user_id)
+);
+UPDATE plan_limits SET value = 60 WHERE plan = 'standard' AND key = 'scripts_per_month';
+UPDATE plan_limits SET value = 20 WHERE plan = 'standard' AND key = 'reel_analyses_per_month';
+INSERT INTO plan_limits (plan, key, value) VALUES ('trial','free_scripts',1), ('standard','free_scripts',1) ON CONFLICT DO NOTHING;
+`,
+  },
 ];
 
 export async function migrate(db: Db) {

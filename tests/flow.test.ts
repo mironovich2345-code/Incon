@@ -225,8 +225,11 @@ test('будущие разделы честно помечены недосту
   const env = await makeEnv();
   await onboardWithSite(env, 70);
   await env.send(70, { cb: 'region|skip' }); await env.send(70, { cb: 'goals|skip' }); await env.send(70, { cb: 'competitors|skip' }); await env.send(70, { cb: 'confirm|ok' });
-  for (const id of ['create', 'review', 'scripts']) assert.match(env.all(await env.send(70, { cb: `menu|${id}` })), /пока недоступен|пока недоступно|Сценариев пока нет/);
+  for (const id of ['review']) assert.match(env.all(await env.send(70, { cb: `menu|${id}` })), /пока недоступен|пока недоступно|Сценариев пока нет/);
   assert.match(env.all(await env.send(70, { cb: 'menu|sub' })), /Оплата пока не подключена/);
+  assert.match(env.all(await env.send(70, { cb: 'menu|create' })), /Как создать сценарий/);
+  assert.match(env.all(await env.send(70, { cb: 'create|home' }).then(() => env.send(70, { cb: 'menu|scripts' }))), /Мои сценарии/);
+  await env.send(70, { cb: 'scripts|home' });
   assert.match(env.all(await env.send(70, { cb: 'menu|competitors' })), /Мои конкуренты/);
 });
 

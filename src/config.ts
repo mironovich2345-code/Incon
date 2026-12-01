@@ -23,6 +23,10 @@ const schema = z.object({
   TRENDSEE_CACHE_TTL_HOURS: z.coerce.number().positive().default(24),
   TRENDSEE_MIN_VIEWS: z.coerce.number().int().nonnegative().default(5000),
   TRENDSEE_CREDIT_RUB: z.coerce.number().nonnegative().optional(),
+  NODE_ENV: z.string().optional(),
+  // true — разрешить синтетические данные (mock Trendsee, тестовые сценарии) в рабочей среде: только для staging.
+  ALLOW_SYNTHETIC: z.enum(['true', 'false']).default('false'),
+  OPENAI_SCRIPT_MODEL: z.string().optional(),
   SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
 });
 export type Config = z.infer<typeof schema>;

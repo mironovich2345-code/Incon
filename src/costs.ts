@@ -5,9 +5,11 @@ export class LimitError extends Error {
 }
 
 /** Платное/лимитируемое действие → ключ лимита подписки. */
-export const ACTION_LIMITS: Record<string, { key: string; period: 'day' | 'month' }> = {
+export const ACTION_LIMITS: Record<string, { key: string; period: 'day' | 'month'; countFailed?: boolean }> = {
   site_analysis: { key: 'site_analyses_per_day', period: 'day' },
   top_reels_view: { key: 'top_reels_views_per_day', period: 'day' },
+  // Сценарии: считаются успешные и неподтверждённые генерации; первая бесплатная (meta.free) квоту не расходует.
+  script: { key: 'scripts_per_month', period: 'month', countFailed: false },
   // Следующие этапы: top_reels → top_reels_views_per_day, script → scripts_per_month, reel_analysis → reel_analyses_per_month.
 };
 
@@ -28,18 +30,18 @@ export async function reserve(db: Db, input: ReserveInput): Promise<number> {
     if (rule && rule.key in limits) {
       const since = rule.period === 'day' ? "date_trunc('day', now())" : "date_trunc('month', now())";
       const [{ n }] = await q.query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = $2 AND created_at >= ${since}`, [input.userId, input.action]);
+        `SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = $2 AND created_at >= ${since}${rule.countFailed === false ? " AND status NOT IN ('failed','unconfirmed') AND COALESCE(meta->>'free','') <> 'true'" : ''}`, [input.userId, input.action]);
       if (n >= limits[rule.key]) throw new LimitError(`Лимит действия исчерпан (${limits[rule.key]} ${rule.period === 'day' ? 'в сутки' : 'в месяц'}). Попробуйте позже или обновите подписку.`);
     }
     const monthCap = limits.monthly_cost_micro_usd;
     if (monthCap !== undefined) {
       const [{ s }] = await q.query<{ s: number }>(
-        `SELECT COALESCE(SUM(GREATEST(cost_micro, CASE WHEN status = 'reserved' THEN est_cost_micro ELSE 0 END)),0)::float8 AS s
+        `SELECT COALESCE(SUM(GREATEST(cost_micro, CASE WHEN status IN ('reserved','unconfirmed') THEN est_cost_micro ELSE 0 END)),0)::float8 AS s
          FROM usage_ledger WHERE user_id = $1 AND status <> 'failed' AND created_at >= date_trunc('month', now())`, [input.userId]);
       if (Number(s) + input.estimateMicro > monthCap) throw new LimitError('Месячный бюджет расходов на ИИ для вашего тарифа исчерпан.');
     }
     const [{ g }] = await q.query<{ g: number }>(
-      `SELECT COALESCE(SUM(GREATEST(cost_micro, CASE WHEN status = 'reserved' THEN est_cost_micro ELSE 0 END)),0)::float8 AS g
+      `SELECT COALESCE(SUM(GREATEST(cost_micro, CASE WHEN status IN ('reserved','unconfirmed') THEN est_cost_micro ELSE 0 END)),0)::float8 AS g
        FROM usage_ledger WHERE status <> 'failed' AND created_at >= date_trunc('day', now())`);
     if (Number(g) + input.estimateMicro > input.globalDailyCapMicro) throw new LimitError('Сервис временно перегружен. Попробуйте позже.');
     const [row] = await q.query<{ id: number }>(
@@ -56,4 +58,13 @@ export async function settle(db: Db, id: number, costMicro: number, units = 0) {
 export async function fail(db: Db, id: number, costMicro = 0) {
   await db.query('UPDATE usage_ledger SET status = $2, cost_micro = $3, settled_at = now() WHERE id = $1',
     [id, costMicro > 0 ? 'done' : 'failed', Math.round(costMicro)]);
+}
+
+/** Резервы, оставшиеся после падения процесса, не считаются нулевыми: они остаются в бюджете по оценке до ручной сверки. */
+export async function markStale(db: Db, minutes = 10) {
+  await db.query(`UPDATE usage_ledger SET status = 'unconfirmed' WHERE status = 'reserved' AND created_at < now() - ($1 || ' minutes')::interval`, [String(minutes)]);
+}
+/** Сверка неопределённой операции: итог и фактическая стоимость. */
+export async function resolveLedger(db: Db, id: number, outcome: 'done' | 'failed', costMicro = 0) {
+  await db.query("UPDATE usage_ledger SET status = $2, cost_micro = $3, settled_at = now() WHERE id = $1 AND status IN ('reserved','unconfirmed')", [id, outcome, Math.round(costMicro)]);
 }

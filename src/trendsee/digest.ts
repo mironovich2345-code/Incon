@@ -64,6 +64,12 @@ export class DigestService {
     return [{ text: [title, note].filter(Boolean).join('\n') }, ...posts.map((p, i) => cardReply(profile, p, i + 1, posts.length, now))];
   }
 
+  /** Есть ли сегодня уже сформированная подборка: её повторный показ бесплатен и лимит не расходует. */
+  async hasToday(userId: number): Promise<boolean> {
+    const [r] = await this.db.query('SELECT 1 FROM digest_deliveries WHERE user_id = $1 AND local_date = $2 AND items IS NOT NULL', [userId, moscow(this.now()).date]);
+    return Boolean(r);
+  }
+
   /** «Актуальная подборка»: если сегодня уже была — показываем её же, иначе формируем новую. */
   async current(userId: number, profile: Profile, kind: 'manual' | 'first'): Promise<Reply[]> {
     const day = moscow(this.now()).date;

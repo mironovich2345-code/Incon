@@ -120,14 +120,16 @@ test('изоляция: чужой ролик нельзя передать в �
   assert.match(env.all(await env.send(31, { cb: foreign })), /недоступен/);
   assert.equal((await env.db.query('SELECT 1 FROM script_requests WHERE user_id = (SELECT id FROM users WHERE tg_id = 31)')).length, 0);
   const ok = await env.send(30, { cb: foreign });
-  assert.match(env.all(ok), /RS-03/);
+  assert.match(env.all(ok), /Формула:/);
   const [req] = await env.db.query<any>('SELECT status, context FROM script_requests');
-  assert.equal(req.status, 'waiting_rs03');
+  assert.equal(req.status, 'generated');
   assert.equal(req.context.company, 'Компания 30');
   assert.ok(req.context.post.caption);
   // повторное нажатие не плодит записи
   await env.send(30, { cb: foreign });
   assert.equal((await env.db.query('SELECT 1 FROM script_requests')).length, 1);
+  assert.equal((await env.db.query('SELECT 1 FROM scripts')).length, 1, 'повторное нажатие не создаёт второй сценарий');
+  assert.equal((await env.db.query("SELECT 1 FROM usage_ledger WHERE action = 'script'")).length, 1, 'и не создаёт второго списания');
 });
 
 test('конкуренты: добавление по ссылке, лимит пять, удаление, сортировка, передача ролика', async () => {
@@ -156,7 +158,7 @@ test('конкуренты: добавление по ссылке, лимит �
   assert.deepEqual(dates, [...dates].sort().reverse());
   assert.doesNotMatch(cards(byDate)[0].text, /Почему подходит вам/);
   // передача в сценарист
-  assert.match(env.all(await env.send(40, { cb: mk(cards(byDate)[0]) })), /RS-03/);
+  assert.match(env.all(await env.send(40, { cb: mk(cards(byDate)[0]) })), /Основано на: @/);
   // удаление только из личного списка
   await env.send(40, { cb: 'comp_view|back' });
   const afterDel = await env.send(40, { cb: `comp|d:${rowId}` });
@@ -310,8 +312,10 @@ test('ошибки провайдера 402/429/503 блокируют повт�
     await confirmed(env, 71);
     assert.equal(adapter.calls.evidence, first, 'пока провайдер заблокирован, вызовов нет');
     assert.equal(adapter.charges, 0);
-    const failed = await env.db.query<any>("SELECT http_status FROM trendsee_ops WHERE kind='api' AND status='failed'");
-    assert.equal(failed[0].http_status, status);
+    const op = await env.db.query<any>("SELECT http_status, status, credits FROM trendsee_ops WHERE kind='api' AND op='evidence_research'");
+    assert.equal(op[0].http_status, status);
+    // 402/429 — провайдер точно не списал; 503 — результат неизвестен, 15 кредитов остаются в бюджете до сверки
+    assert.deepEqual([op[0].status, op[0].credits], status === 503 ? ['unconfirmed', 15] : ['failed', 0]);
   }
   // устаревший кеш при сбое обновления
   const adapter = new MockTrendsee({ now: () => D0 });

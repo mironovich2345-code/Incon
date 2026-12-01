@@ -26,7 +26,7 @@ test('миграции идемпотентны, лимиты тарифов з�
   await migrate(db); await migrate(db);
   const rows = await db.query<any>("SELECT key FROM plan_limits WHERE plan='trial'");
   assert.ok(rows.some(r => r.key === 'scripts_per_month'));
-  assert.equal((await db.query('SELECT 1 FROM schema_migrations')).length, 3);
+  assert.equal((await db.query('SELECT 1 FROM schema_migrations')).length, 4);
 });
 
 test('healthcheck: 200 при живой базе, 503 при недоступной', async () => {
