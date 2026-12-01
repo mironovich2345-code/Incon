@@ -23,6 +23,12 @@ const schema = z.object({
   TRENDSEE_CACHE_TTL_HOURS: z.coerce.number().positive().default(24),
   TRENDSEE_MIN_VIEWS: z.coerce.number().int().nonnegative().default(5000),
   TRENDSEE_CREDIT_RUB: z.coerce.number().nonnegative().optional(),
+  // Закрытый пилот: доступ только по списку Telegram ID; админы управляют списком командой /pilot.
+  PILOT_MODE: z.enum(['true', 'false']).default('false'),
+  PILOT_ADMIN_IDS: z.string().default(''),
+  PILOT_PAUSED: z.enum(['true', 'false']).default('false'),
+  PILOT_SCRIPTS_PER_MONTH: z.coerce.number().int().positive().default(30),
+  PILOT_MONTHLY_COST_MICRO_USD: z.coerce.number().int().positive().default(1_500_000),
   NODE_ENV: z.string().optional(),
   // true — разрешить синтетические данные (mock Trendsee, тестовые сценарии) в рабочей среде: только для staging.
   ALLOW_SYNTHETIC: z.enum(['true', 'false']).default('false'),

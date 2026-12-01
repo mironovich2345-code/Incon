@@ -359,7 +359,8 @@ test('live-режим без разрешений поставщика и пла
     const env = await makeEnv({ now: () => D0, adapter, trendsee });
     const r = await confirmed(env, 90);
     assert.equal(cards(r).length, 0);
-    assert.match(env.all(r), trendsee.mode === 'disabled' ? /пока не подключён/ : /не разрешён к запуску/);
+    assert.match(env.all(r), /Профиль сохранён/);
+    assert.doesNotMatch(env.all(r), /Подбираю первую подборку/, 'без разрешённого источника подборка не запускается и не шумит');
     assert.deepEqual(adapter.calls, { wallet: 0, evidence: 0, addBlogger: 0, bloggers: 0, posts: 0 });
   }
 });

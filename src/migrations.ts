@@ -310,6 +310,47 @@ CREATE TABLE script_evaluations (
 );
 `,
   },
+  {
+    id: 6,
+    sql: `
+CREATE TABLE pilot_users (
+  tg_id bigint PRIMARY KEY,
+  added_by bigint,
+  note text,
+  added_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE user_limits (
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key text NOT NULL,
+  value bigint NOT NULL,
+  PRIMARY KEY (user_id, key)
+);
+ALTER TABLE script_versions ADD COLUMN latency_ms integer;
+ALTER TABLE script_versions ADD COLUMN tokens integer NOT NULL DEFAULT 0;
+CREATE TABLE script_reviews (
+  id bigserial PRIMARY KEY,
+  script_id bigint NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  reviewer_user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  rating integer,
+  comment text,
+  good_parts jsonb NOT NULL DEFAULT '[]'::jsonb,
+  bad_parts jsonb NOT NULL DEFAULT '[]'::jsonb,
+  formula_id text NOT NULL,
+  formula_version text NOT NULL,
+  prompt_version text NOT NULL,
+  model text NOT NULL,
+  synthetic boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (script_id, version, reviewer_user_id)
+);
+INSERT INTO plan_limits (plan, key, value) VALUES
+  ('pilot','scripts_per_month',30), ('pilot','free_scripts',1), ('pilot','site_analyses_per_day',6), ('pilot','monthly_cost_micro_usd',1500000),
+  ('pilot','competitors_max',5), ('pilot','top_reels_views_per_day',5), ('pilot','reel_analyses_per_month',20)
+ON CONFLICT DO NOTHING;
+`,
+  },
 ];
 
 export async function migrate(db: Db) {

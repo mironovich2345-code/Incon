@@ -14,6 +14,7 @@ export function actionButtons(id: number): Button[][] {
     [b('dur', id, '⏱ Изменить длительность'), b('pub', id, '📝 Описание публикации')],
     [b('copy', id, '📋 Скопировать текст'), b('save', id, '💾 Сохранить')],
     [b('rate', id, '⭐ Оценить'), b('vers', id, '🕘 Версии')],
+    [b('rv', id, '🧪 Отзыв продюсера')],
     [b('menu', id, '🏠 В меню')],
   ];
 }
@@ -21,15 +22,21 @@ export function actionButtons(id: number): Button[][] {
 export function sourceLine(d: ScriptDoc): string {
   const s = d.source;
   if (s.kind === 'idea') return 'Основано на: ваша тема (без внешних источников)';
+  if (s.kind === 'manual') return `Основано на: вручную предоставленн${s.level === 'transcript' ? 'ая транскрипция' : 'ое описание'} ролика${s.url ? ` (${s.url})` : ''}. Видео мы не скачивали и не просматривали; формулировки источника не копируются.`;
   const who = s.account ? `@${s.account}: ` : '';
   const link = s.url ? `\nСсылка на источник вдохновения: ${s.url}` : '\nСсылка на оригинал недоступна в данных провайдера';
   const note = s.level === 'transcript' || s.level === 'video' ? '' : ' Мы не утверждаем, что ролик просмотрен или разобран по структуре.';
   return `Основано на: ${who}${SOURCE_LABELS[s.level]}.${note}${link}`;
 }
 
+export const READINESS: Record<ScriptDoc['readiness'], string> = {
+  ready: '✅ Технические проверки пройдены. Редакторская оценка (естественность, хук, оригинальность) ещё не выполнена — прочитайте вслух перед съёмкой.',
+  incomplete: '⚠️ ЧЕРНОВИК: не заполнены данные, без которых сценарий нельзя снимать (см. ниже). Мы не выдумываем факты за вас.',
+  needs_fixes: '⚠️ Есть замечания автопроверки — исправьте их перед съёмкой (см. ниже).',
+};
 export function overview(d: ScriptDoc, o: { synthetic: boolean; version: number; free?: boolean; reused?: boolean }): string {
   return clip([
-    `✍️ ${d.title}`, `Версия ${o.version}`,
+    `✍️ ${d.title}`, `Версия ${o.version}${d.edited ? ' (исправлена вручную)' : ''}`, READINESS[d.readiness ?? 'ready'],
     `Идея: ${d.idea}`,
     `Цель: ${GOALS[d.goal]} · Аудитория: ${d.audience}`,
     `Длительность: ≈${d.durationSec} с (${d.words} слов; выбрано ${d.durationKey.replace('-', '–')} с)`,
@@ -55,7 +62,7 @@ export function tips(d: ScriptDoc): string {
   const lines: string[] = ['🎥 Рекомендации по съёмке', ...d.filming.map(x => `• ${x}`)];
   if (d.visuals.length) lines.push('', 'Визуальные вставки', ...d.visuals.map(x => `• ${x}`));
   if (d.missingFacts.length) lines.push('', '✋ Добавьте свои данные перед съёмкой (мы их не выдумываем):', ...d.missingFacts.map(x => `• ${x}`));
-  if (d.warnings.length) lines.push('', '⚠️ Автопроверка заметила, проверьте перед съёмкой:', ...d.warnings.map(x => `• ${x}`));
+  if (d.warnings.filter(w => !/^Не заполнено/.test(w)).length) lines.push('', '⚠️ Автопроверка заметила, проверьте перед съёмкой:', ...d.warnings.filter(w => !/^Не заполнено/.test(w)).map(x => `• ${x}`));
   return clip(lines.join('\n'));
 }
 

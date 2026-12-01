@@ -20,4 +20,6 @@ Healthcheck: `GET /health` (200 при живой БД, 503 иначе). Оши�
 
 Этап 3 (RS-03): сценарист, лор компании, методология продюсера — `docs/rs03-report.md`, `docs/methodology-import.md`, `docs/demo-scripts.md`.
 
+Закрытый пилот (RS-03.1): `docs/rs03-1-report.md`, `docs/pilot-runbook.md`, `docs/pilot-test-plan.md`, `docs/methodology-protection.md`.
+
 Документы: `docs/architecture.md`, `docs/reuse.md`, `docs/trendsee.md`, `docs/risks.md`, `docs/test-report.md`.

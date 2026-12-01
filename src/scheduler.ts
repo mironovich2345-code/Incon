@@ -11,7 +11,7 @@ const MAX_ATTEMPTS = 3;
 export class DailyScheduler {
   private timer?: NodeJS.Timeout;
   private running = false;
-  constructor(private readonly db: Db, private readonly digest: DigestService, private readonly deliver: Deliver, private readonly now: () => number = Date.now) {}
+  constructor(private readonly db: Db, private readonly digest: DigestService, private readonly deliver: Deliver, private readonly now: () => number = Date.now, private readonly pilot?: { enabled: boolean; adminIds: Set<number>; paused: boolean }) {}
 
   start(intervalMs = 30_000) { this.timer = setInterval(() => { void this.tick().catch(e => logError(this.db, 'scheduler', e)); }, intervalMs); }
   stop() { if (this.timer) clearInterval(this.timer); }
@@ -19,6 +19,7 @@ export class DailyScheduler {
   /** Один проход: отправляет подборки тем, у кого наступило время и сегодня ещё не было доставки. */
   async tick(limit = 50): Promise<number> {
     if (this.running) return 0;
+    if (!this.digest.trends.available().ok || this.pilot?.paused) return 0; // нет источника трендов или пилот на паузе: ничего не отправляем и не тратим
     this.running = true;
     try {
       const { date, hm } = moscow(this.now());
@@ -26,7 +27,7 @@ export class DailyScheduler {
         `SELECT u.id::int AS id, u.chat_id::float8 AS chat_id FROM users u
          JOIN profiles p ON p.user_id = u.id AND p.status = 'confirmed'
          LEFT JOIN user_settings s ON s.user_id = u.id
-         WHERE COALESCE(s.daily_enabled, true) AND COALESCE(s.daily_time, '09:00') <= $1
+         WHERE ${this.pilot?.enabled ? `(u.tg_id IN (SELECT tg_id FROM pilot_users)${this.pilot.adminIds.size ? ` OR u.tg_id IN (${[...this.pilot.adminIds].join(',')})` : ''}) AND` : ''} COALESCE(s.daily_enabled, true) AND COALESCE(s.daily_time, '09:00') <= $1
          AND NOT EXISTS (SELECT 1 FROM digest_deliveries d WHERE d.user_id = u.id AND d.local_date = $2
            AND (d.status IN ('sent','skipped') OR d.attempts >= ${MAX_ATTEMPTS} OR d.claimed_at > now() - interval '${STALE_MINUTES} minutes'))
          ORDER BY u.id LIMIT ${Math.floor(limit)}`, [hm, date]);

@@ -35,7 +35,7 @@ export class CompetitorService {
   async addPending(user: User, input: string): Promise<AddResult> {
     const username = parseInstagram(input);
     if (!username) return { ok: false, message: 'Пришлите ссылку на профиль Instagram вида instagram.com/имя или @имя.' };
-    const max = (await getLimits(this.db, user.plan)).competitors_max ?? 5;
+    const max = (await getLimits(this.db, user.plan, user.id)).competitors_max ?? 5;
     const rows = await this.list(user.id);
     const existing = rows.find(r => r.username === username);
     if (existing) return { ok: true, row: existing, note: 'Этот аккаунт уже в вашем списке.' };

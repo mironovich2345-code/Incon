@@ -21,12 +21,19 @@ test('конфигурация: ошибки не раскрывают знач�
   assert.equal(loadConfig({ DATABASE_URL: 'x', OPENAI_API_KEY: '' }).LLM_PROVIDER, 'offline');
 });
 
+test('конфигурация закрытого пилота: Trendsee выключен, OpenAI включён, ключи не попадают в сообщения об ошибках', () => {
+  const c = loadConfig({ DATABASE_URL: 'x', NODE_ENV: 'production', PILOT_MODE: 'true', PILOT_ADMIN_IDS: '1,2', LLM_PROVIDER: 'openai', OPENAI_API_KEY: 'sk-secret-123456', TRENDSEE_MODE: 'disabled', PILOT_SCRIPTS_PER_MONTH: '40' });
+  assert.deepEqual([c.PILOT_MODE, c.TRENDSEE_MODE, c.LLM_PROVIDER, c.PILOT_SCRIPTS_PER_MONTH, c.ALLOW_SYNTHETIC, c.TRENDSEE_ALLOW_PAID], ['true', 'disabled', 'openai', 40, 'false', 'false']);
+  assert.throws(() => loadConfig({ DATABASE_URL: 'x', LLM_PROVIDER: 'openai' }), /OPENAI_API_KEY/);
+  assert.throws(() => loadConfig({ DATABASE_URL: 'x', PILOT_MODE: 'maybe', OPENAI_API_KEY: 'sk-secret-123456' }), (e: Error) => /PILOT_MODE/.test(e.message) && !/sk-secret/.test(e.message));
+});
+
 test('миграции идемпотентны, лимиты тарифов заполнены', async () => {
   const db = await openDb('pglite:memory');
   await migrate(db); await migrate(db);
   const rows = await db.query<any>("SELECT key FROM plan_limits WHERE plan='trial'");
   assert.ok(rows.some(r => r.key === 'scripts_per_month'));
-  assert.equal((await db.query('SELECT 1 FROM schema_migrations')).length, 5);
+  assert.equal((await db.query('SELECT 1 FROM schema_migrations')).length, 6);
 });
 
 test('healthcheck: 200 при живой базе, 503 при недоступной', async () => {

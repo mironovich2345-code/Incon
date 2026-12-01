@@ -90,7 +90,7 @@ export class OfflineScriptProvider implements ScriptProvider {
     return { script, costMicro: 0, units: 0 };
   }
 
-  /** PRODUCER-001: разбор проекта. Собирается ТОЛЬКО из подтверждённых данных проекта; недостающее — маркеры, а не выдумка. */
+  /** Сборщик «разбор проекта» (assembler=project-breakdown). Собирается ТОЛЬКО из подтверждённых данных проекта; недостающее — маркеры, а не выдумка. */
   private p001(input: GenerateInput) {
     const { company: c, lore, project: p, formula: f } = input;
     const topic = topicPhrase(input.topic);
@@ -119,7 +119,7 @@ export class OfflineScriptProvider implements ScriptProvider {
     return this.finish(input, script);
   }
 
-  /** PRODUCER-002: список решений «личный мотив → решение». Мотивы и решения — только от клиента. */
+  /** Сборщик «список решений» (assembler=decision-list): «личный мотив → решение». Мотивы и решения — только от клиента. */
   private p002(input: GenerateInput) {
     const { company: c, lore, points = [], formula: f } = input;
     const topic = topicPhrase(input.topic);
@@ -152,8 +152,8 @@ export class OfflineScriptProvider implements ScriptProvider {
   }
 
   async generate(input: GenerateInput) {
-    if (input.formula.id === 'producer-001') return this.p001(input);
-    if (input.formula.id === 'producer-002') return this.p002(input);
+    if (input.formula.assembler === 'project-breakdown') return this.p001(input);
+    if (input.formula.assembler === 'decision-list') return this.p002(input);
     const { company: c, settings: s, formula: f, variant } = input;
     const topic = topicPhrase(input.topic);
     const fillT = (t: string) => fill(t, c, topic);
@@ -171,17 +171,12 @@ export class OfflineScriptProvider implements ScriptProvider {
     let words = fixed;
     for (const x of beats) {
       const w = wc(x.sentences);
-      if (chosen.length && words + w > hi * 2.6) break;
+      if (chosen.length && words + w > hi * 2.4) break;
       chosen.push({ b: x.b, sentences: [...x.sentences] }); words += w;
     }
-    // 2. Если текста мало для выбранной длительности — добавляем нейтральные пояснения без фактов.
+    // Текст не раздувается шаблонными фразами: если объёма не хватает, автопроверка честно сообщит об этом.
     const extra: string[] = [];
-    const pool = [...ELAB.filter(e => c.region || !e.includes('{region}')), ...(s.style === 'educational' ? ['Запомните главное по теме «{topic}»: сначала задача, потом решение.'] : [])];
-    const start = h(`${topic}|${variant}`) % Math.max(1, pool.length);
-    const need = lo * 2.0 * 1.15;
-    for (let i = 0; words < need && i < pool.length; i++) { const e = fillT(pool[(start + i) % pool.length]); extra.push(e); words += wc([e]); }
     const body = chosen.map(x => ({ say: x.sentences.join(' '), show: SHOW[s.format] }));
-    if (extra.length) body.push({ say: extra.join(' '), show: 'Общий план или возвращение в кадр.' });
     const script: ModelScript = {
       title: `${f.title}: ${topic}`.slice(0, 118), idea: `Раскрыть тему «${topic}» по формуле «${f.title}»: ${low(f.mechanic.split('.')[0])}.`.slice(0, 390),
       audience: c.audience.slice(0, 190), hook, body, finale: { say: finaleSay, cta: ctaText },

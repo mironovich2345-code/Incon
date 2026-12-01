@@ -34,6 +34,8 @@ export interface Formula {
   rules?: string[]; adaptedRules?: string[];
   /** Какие данные клиента нужны, чтобы формула применялась без выдумывания: подтверждённый проект и/или список решений с мотивами. */
   requires?: ('project' | 'points')[];
+  /** Способ сборки текста из данных клиента (для формул, требующих проект или список решений). */
+  assembler?: 'project-breakdown' | 'decision-list';
 }
 export const formulaSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,60}$/), version: z.string().regex(/^\d+\.\d+\.\d+$/), title: z.string().min(3).max(120),
@@ -50,6 +52,7 @@ export const formulaSchema = z.object({
   blocks: z.array(z.object({ name: z.string().max(80), goal: z.string().max(200), from: z.number(), to: z.number() })).max(12).optional(),
   rules: z.array(z.string().max(400)).max(30).optional(), adaptedRules: z.array(z.string().max(400)).max(30).optional(),
   requires: z.array(z.enum(['project', 'points'])).optional(),
+  assembler: z.enum(['project-breakdown', 'decision-list']).optional(),
 });
 
 /** Уровни полноты данных об источнике. */
@@ -59,7 +62,7 @@ export const SOURCE_LABELS: Record<SourceLevel, string> = {
   description: 'описание публикации — сам ролик и его структура не анализировались', transcript: 'транскрипция ролика', video: 'полный анализ видео',
 };
 export interface SourceMaterial {
-  kind: 'trend' | 'competitor' | 'idea'; level: SourceLevel;
+  kind: 'trend' | 'competitor' | 'idea' | 'manual'; level: SourceLevel;
   /** Недоверенный текст источника (описание, транскрипция), уже очищенный от инструкций. */
   text: string; account?: string | null; url?: string | null; views?: number | null; postId?: number | null;
 }
@@ -83,6 +86,9 @@ export interface ScriptDoc extends ModelScript {
   formulaId: string; formulaVersion: string; formulaStatus: FormulaStatus; formulaTitle: string;
   source: { kind: SourceMaterial['kind']; level: SourceLevel; account?: string | null; url?: string | null; views?: number | null };
   teleprompter: string; warnings: string[];
+  /** ready — технические проверки пройдены (редакторская оценка не выполнена); incomplete — есть незаполненные маркеры; needs_fixes — есть замечания автопроверки. */
+  readiness: 'ready' | 'incomplete' | 'needs_fixes';
+  unfilled: string[]; edited?: boolean; editedFrom?: number;
   /** Хронометраж формулы продюсера (переопределяет выбранную длительность). */
   timing?: { sec: [number, number]; words: [number, number] };
 }
@@ -99,6 +105,8 @@ export interface GenerateInput {
   company: CompanyContext; settings: ScriptSettings & { goal: Goal }; formula: Formula; source: SourceMaterial; topic: string;
   /** Номер варианта: для детерминированного выбора хука/формулировок в тестовом режиме. */
   variant: number; violations?: string[];
+  /** Ответы клиента на уточняющие вопросы (его собственные подтверждённые сведения). */
+  extra?: string;
 }
 export type RefineKind = 'hook' | 'simpler' | 'selling';
 export interface RefineInput { lore: Lore; doc: ScriptDoc; kind: RefineKind; company: CompanyContext; formula: Formula; variant: number }

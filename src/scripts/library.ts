@@ -52,7 +52,7 @@ export function selectFormula(formulas: Formula[], i: SelectInput): { formula: F
     if (f.niches.includes(i.niche) || f.niches.includes('*')) score += 1;
     if (f.status === 'approved' && hits.length) { score += 3; why.push('утверждённая'); }
     // Приоритет методологии продюсера: подходящая формула продюсера выигрывает у универсальных резервных.
-    if (f.origin === 'producer' && (hits.length > 0 || (f.requires?.includes('points') && (i.pointsCount ?? 0) >= MIN_POINTS))) { score += 12; why.push('методология продюсера'); }
+    if ((f.origin === 'producer' || f.assembler) && (hits.length > 0 || (f.requires?.includes('points') && (i.pointsCount ?? 0) >= MIN_POINTS))) { score += 12; why.push('методология продюсера'); }
     return { f, score, why, tie: h(`${f.id}|${i.topic}|${i.variant ?? 0}`) };
   }).sort((a, b) => b.score - a.score || a.tie - b.tie);
   const top = scored[0];

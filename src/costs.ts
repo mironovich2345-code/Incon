@@ -13,9 +13,12 @@ export const ACTION_LIMITS: Record<string, { key: string; period: 'day' | 'month
   // Следующие этапы: top_reels → top_reels_views_per_day, script → scripts_per_month, reel_analysis → reel_analyses_per_month.
 };
 
-export async function getLimits(db: { query: Db['query'] }, plan: string): Promise<Record<string, number>> {
+export async function getLimits(db: { query: Db['query'] }, plan: string, userId?: number): Promise<Record<string, number>> {
   const rows = await db.query<{ key: string; value: number }>('SELECT key, value::float8 AS value FROM plan_limits WHERE plan = $1', [plan]);
-  return Object.fromEntries(rows.map(r => [r.key, Number(r.value)]));
+  const limits = Object.fromEntries(rows.map(r => [r.key, Number(r.value)]));
+  // Индивидуальные квоты (пилот) перекрывают тариф.
+  if (userId !== undefined) for (const r of await db.query<{ key: string; value: number }>('SELECT key, value::float8 AS value FROM user_limits WHERE user_id = $1', [userId])) limits[r.key] = Number(r.value);
+  return limits;
 }
 
 export interface ReserveInput { userId: number; action: string; provider: string; estimateMicro: number; globalDailyCapMicro: number; meta?: Record<string, unknown> }
@@ -25,7 +28,7 @@ export async function reserve(db: Db, input: ReserveInput): Promise<number> {
   return db.tx(async q => {
     const [user] = await q.query<{ plan: string }>('SELECT plan FROM users WHERE id = $1 FOR UPDATE', [input.userId]);
     if (!user) throw new LimitError('Пользователь не найден.');
-    const limits = await getLimits(q, user.plan);
+    const limits = await getLimits(q, user.plan, input.userId);
     const rule = ACTION_LIMITS[input.action];
     if (rule && rule.key in limits) {
       const since = rule.period === 'day' ? "date_trunc('day', now())" : "date_trunc('month', now())";

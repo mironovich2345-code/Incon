@@ -7,11 +7,12 @@ import { parsePublicUrl, FetchBlockedError } from '../site/safeFetch.js';
 import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
+import { DENIED, PAUSED, adminCommand, isAllowed, type PilotConfig } from '../pilot.js';
 import { getLore, loreSummary, refreshPreliminary, saveLore, loreStats } from '../lore/lore.js';
 import { LORE_TEXT_KEYS } from '../lore/types.js';
 import { FIELD_HINT, LORE_TITLES, PROJECT_HINT, confirmHypotheses, isTextKey, parseMagnet, parseProject, setTextField } from '../lore/edit.js';
 import { CompetitorService, parseInstagram } from '../trendsee/competitors.js';
-import { RATING_REASONS, ScriptService, type GenResult, type RefineArg } from '../scripts/service.js';
+import { RATING_REASONS, ScriptService, type GenRequest, type GenResult, type RefineArg } from '../scripts/service.js';
 import { actionButtons, fullReplies, overview, publication, scriptBody, teleprompter, tips } from '../scripts/render.js';
 import { DURATIONS, FORMATS, GOALS as SCRIPT_GOALS, STYLES, type DurationKey, type Format, type Goal, type Style } from '../scripts/types.js';
 import { DigestService, UNAVAILABLE_TEXT, moscow } from '../trendsee/digest.js';
@@ -27,7 +28,7 @@ export interface SiteAnalyzerPort {
   estimateMicro(): number;
   analyze(input: { rawUrl: string; company: string; niche: string; subniche: string }): Promise<SiteAnalysis>;
 }
-export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number; digest: DigestService; competitors: CompetitorService; scripts: ScriptService }
+export interface EngineDeps { pilot?: PilotConfig; db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number; digest: DigestService; competitors: CompetitorService; scripts: ScriptService }
 
 const ANALYSIS_STALE_MS = 120_000;
 const b = (step: string, action: string, text: string): Button => ({ text, data: `${step}|${action}` });
@@ -55,8 +56,18 @@ export class BotEngine {
     const { db } = this.deps;
     let userId: number | null = null;
     try {
+      const pilot = this.deps.pilot;
+      if (pilot?.enabled) {
+        // Закрытый контур: посторонние не создают записей, не вызывают платные API и не видят данных.
+        const admin = pilot.adminIds.has(e.tgUserId);
+        if (/^\/id(@\w+)?$/i.test(e.text ?? '')) return [{ text: `Ваш Telegram ID: ${e.tgUserId}. Сообщите это число владельцу пилота, чтобы получить доступ.` }];
+        if (admin && /^\/pilot(@\w+)?(\s|$)/i.test(e.text ?? '')) return adminCommand(db, e.tgUserId, e.text!.replace(/^\/pilot(@\w+)?/i, '/pilot'));
+        if (!await isAllowed(db, pilot, e.tgUserId)) return [{ text: DENIED }];  // посторонним не раскрываем даже паузу
+        if (pilot.paused && !admin) return [{ text: PAUSED }];
+      }
       if ((await db.query('SELECT 1 FROM processed_updates WHERE update_id = $1', [e.updateId])).length) return [];
       const user = await upsertUser(db, e);
+      if (pilot?.enabled && user.plan === 'trial') { await db.query("UPDATE users SET plan = 'pilot' WHERE id = $1", [user.id]); user.plan = 'pilot'; }
       userId = user.id;
       const replies = await this.route(user, e);
       await db.query('INSERT INTO processed_updates (update_id) VALUES ($1) ON CONFLICT DO NOTHING', [e.updateId]);
@@ -158,9 +169,15 @@ export class BotEngine {
       case 'create':
         return [{ text: 'Как создать сценарий? Настройки необязательны: по умолчанию сценарий создаётся сразу.', buttons: [
           [b('create', 'trend', '🔥 На основе тренда')], [b('create', 'comp', '👥 На основе конкурента')], [b('create', 'idea', '💡 На свою тему')],
+          [b('create', 'mdesc', '📎 По описанию ролика'), b('create', 'mtr', '📎 По транскрипции')],
           [b('create', 'sset', '⚙️ Настройки сценария')], [b('create', 'home', '⬅️ В меню')]] }];
       case 'idea':
         return [{ text: 'Напишите идею своими словами, например: «Хочу рассказать, почему нельзя экономить на фундаменте». Данные о компании я возьму из профиля.\nЕсли хотите список решений, добавьте строки «мотив → решение» (3–6 строк): так я не буду ничего придумывать за вас.', buttons: [[b('idea', 'cancel', 'Отмена')]] }];
+      case 'manual_text':
+        return [{ text: `Вставьте ${data.level === 'transcript' ? 'транскрипцию (расшифровку речи) ролика' : 'описание публикации'} текстом, до 3000 символов. Видео загружать не нужно: мы его не скачиваем и не просматриваем. Формулировки не копируются, текст служит вдохновением.`, buttons: [[b('manual_text', 'cancel', 'Отмена')]] }];
+      case 'qa': return this.qaReply((data.questions as string[]) ?? []);
+      case 'rv_comment': return [{ text: 'Напишите комментарий к сценарию одним сообщением.', buttons: [[b('rv_comment', 'cancel', 'Отмена')]] }];
+      case 'rv_edit': return [{ text: 'Пришлите ваш исправленный вариант текста целиком (сплошным текстом). Исходная версия сохранится.', buttons: [[b('rv_edit', 'cancel', 'Отмена')]] }];
       case 'sset': return this.settingsScript(user);
       case 'lore': return this.loreScreen(user, profile);
       case 'lore_edit': return this.loreEditPrompt(data);
@@ -182,7 +199,7 @@ export class BotEngine {
   private menu(): Reply[] {
     const lock = (id: string) => b('menu', id, `${LOCKED[id].title} 🔒`);
     return [{ text: 'Главное меню. Значком 🔒 отмечены разделы, которые появятся на следующих этапах.', buttons: [
-      [b('menu', 'top', '🔥 Топ-10 Reels')], [b('menu', 'create', '✍️ Создать сценарий')], [lock('review')],
+      [b('menu', 'top', this.deps.digest.trends.available().ok ? '🔥 Топ-10 Reels' : '🔥 Топ-10 Reels 🔒')], [b('menu', 'create', '✍️ Создать сценарий')], [lock('review')],
       [b('menu', 'competitors', '👥 Мои конкуренты')], [b('menu', 'scripts', '📚 Мои сценарии')],
       [b('menu', 'company', '🏢 Моя компания')], [b('menu', 'sub', '💳 Подписка')], [b('menu', 'settings', '⚙️ Настройки')],
     ] }];
@@ -238,6 +255,7 @@ export class BotEngine {
           const first = profile.status !== 'confirmed';
           await patchProfile(db, user.id, { status: 'confirmed' });
           if (!first) return this.go(user, 'menu', {});
+          if (!this.deps.digest.trends.available().ok) return [{ text: '🎉 Профиль сохранён. Он будет основой для всех сценариев. Создавайте сценарии на свою тему в разделе «Создать сценарий».' }, ...await this.go(user, 'menu', {})];
           const fresh = await getProfile(db, user.id);
           const digest = await this.deps.digest.current(user.id, fresh, 'first');
           return [{ text: '🎉 Профиль сохранён. Он будет основой для всех сценариев. Подбираю первую подборку Reels…' }, ...digest, ...await this.go(user, 'menu', {})];
@@ -253,11 +271,20 @@ export class BotEngine {
       case 'create':
         if (action === 'home') return this.go(user, 'menu', {});
         if (action === 'idea') return this.go(user, 'idea', {});
+        if (action === 'mdesc' || action === 'mtr') return this.go(user, 'manual_text', { level: action === 'mtr' ? 'transcript' : 'description' });
         if (action === 'sset') return this.go(user, 'sset', {});
         if (action === 'comp') return [{ text: 'Выберите аккаунт, откройте его лучшие публикации и нажмите «Создать сценарий на основе ролика».' }, ...await this.go(user, 'comp', {})];
         if (action === 'trend') return [{ text: 'Нажмите «Создать сценарий на основе ролика» под подходящим роликом.' }, ...await this.openTop(user, profile), ...await this.go(user, 'menu', {})];
         return this.render(user, step, data);
       case 'idea': return this.go(user, 'create', {});
+      case 'manual_text': case 'rv_comment': case 'rv_edit': return step === 'manual_text' ? this.go(user, 'create', {}) : this.go(user, 'menu', {});
+      case 'qa': {
+        if (action === 'cancel') return this.go(user, 'menu', {});
+        const req = data.req as GenRequest;
+        if (action !== 'skip' || !req) return this.render(user, step, data);
+        await setDialog(db, user.id, 'menu', {});
+        return this.scriptResult(await this.deps.scripts.generate(user, { ...req, skipQuestions: true }));
+      }
       case 'sset': {
         if (action === 'home') return this.go(user, 'create', {});
         const [k, v] = action.split(':');
@@ -337,7 +364,7 @@ export class BotEngine {
       case 'create': return this.go(user, 'create', {});
       case 'scripts': return this.go(user, 'scripts', {});
       case 'sub': {
-        const limits = await getLimits(db, user.plan);
+        const limits = await getLimits(db, user.plan, user.id);
         const [{ n }] = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = 'site_analysis' AND created_at >= date_trunc('day', now())", [user.id]);
         return [{ text: `💳 Подписка\nТариф: ${user.plan === 'trial' ? 'пробный' : user.plan}\nОплата пока не подключена: платные тарифы появятся позже.\n\nЛимиты тарифа:\n• Анализов сайта в сутки: ${limits.site_analyses_per_day ?? '—'} (использовано сегодня: ${n})\n• Конкурентов в профиле: ${limits.competitors_max ?? '—'}\n• Сценариев в месяц: ${limits.scripts_per_month ?? '—'} (с этапа 2)\n• Разборов Reels в месяц: ${limits.reel_analyses_per_month ?? '—'} (с этапа 2)`, buttons: back }];
       }
@@ -388,7 +415,7 @@ export class BotEngine {
         await patchProfile(db, user.id, { goals: clean(text, 100) });
         return this.advance(user, data, 'competitors');
       case 'competitors': {
-        const limits = await getLimits(db, user.plan);
+        const limits = await getLimits(db, user.plan, user.id);
         const max = limits.competitors_max ?? 5;
         const all = [...new Set(text.split(/[\n,;]+/).map(s => clean(s, 100)).filter(s => s.length >= 2))];
         await patchProfile(db, user.id, { competitors: all.slice(0, max) });
@@ -413,10 +440,35 @@ export class BotEngine {
         return [{ text: key === 'leadMagnets' ? 'Сохранено. Пока вы не подтвердите, что материал существует, он не будет упоминаться в роликах.' : 'Сохранено.' }, ...await this.go(user, 'lore', {})];
       }
       case 'idea': {
-        const res = await this.deps.scripts.generate(user, { kind: 'idea', idea: text });
+        const req: GenRequest = { kind: 'idea', idea: text };
+        const res = await this.deps.scripts.generate(user, req);
         if (res.kind === 'input') return [{ text: res.message }];
+        return this.afterGen(user, req, res);
+      }
+      case 'manual_text': {
+        const req: GenRequest = { kind: 'manual', text, level: data.level === 'transcript' ? 'transcript' : 'description' };
+        const res = await this.deps.scripts.generate(user, req);
+        if (res.kind === 'input') return [{ text: res.message }];
+        return this.afterGen(user, req, res);
+      }
+      case 'qa': {
+        const req = data.req as GenRequest;
+        if (!req) return this.go(user, 'menu', {});
         await setDialog(db, user.id, 'menu', {});
-        return this.scriptResult(res);
+        return this.scriptResult(await this.deps.scripts.generate(user, { ...req, extra: [req.extra, text].filter(Boolean).join('\n'), skipQuestions: true }));
+      }
+      case 'rv_comment': {
+        const id = Number(data.scriptId);
+        const ok = await this.deps.scripts.review(user.id, id, { comment: text });
+        await setDialog(db, user.id, 'menu', {});
+        return [{ text: ok ? 'Комментарий сохранён.' : 'Сценарий не найден.', buttons: ok ? this.reviewButtons(id) : undefined }];
+      }
+      case 'rv_edit': {
+        const id = Number(data.scriptId);
+        const saved = await this.deps.scripts.saveEdit(user.id, id, text);
+        await setDialog(db, user.id, 'menu', {});
+        if (!saved) return [{ text: 'Текст слишком короткий или сценарий не найден.' }];
+        return [{ text: `Ваш вариант сохранён как версия ${saved.version}. Исходная версия не изменена.`, buttons: this.reviewButtons(id) }];
       }
       case 'comp_add': {
         const res = await this.deps.competitors.add(user, text);
@@ -435,6 +487,7 @@ export class BotEngine {
 
   // ---------- тренды, конкуренты, настройки ----------
   private async openTop(user: User, profile: Profile): Promise<Reply[]> {
+    if (!this.deps.digest.trends.available().ok) return [{ text: 'Топ-10 Reels пока недоступен: источник трендов не подключён. Остальные разделы работают.' }];
     if (await this.deps.digest.hasToday(user.id)) return this.deps.digest.current(user.id, profile, 'manual');
     try {
       const id = await reserve(this.deps.db, { userId: user.id, action: 'top_reels_view', provider: 'trendsee', estimateMicro: 0, globalDailyCapMicro: this.deps.globalDailyCapMicro });
@@ -448,7 +501,7 @@ export class BotEngine {
 
   private async compList(user: User): Promise<Reply[]> {
     const rows = await this.deps.competitors.list(user.id);
-    const max = (await getLimits(this.deps.db, user.plan)).competitors_max ?? 5;
+    const max = (await getLimits(this.deps.db, user.plan, user.id)).competitors_max ?? 5;
     const lines = rows.length ? rows.map(r => `• @${r.username}${r.note ? ` — ${r.note}` : ''}`).join('\n') : 'Список пока пуст.';
     return [{ text: `👥 Мои конкуренты (${rows.length} из ${max})\n${lines}\n\nОткройте аккаунт, чтобы увидеть его самые успешные публикации.`, buttons: [
       ...rows.map(r => [b('comp', `v:${r.id}`, `📊 @${r.username}`), b('comp', `d:${r.id}`, '🗑 Убрать')]),
@@ -498,10 +551,26 @@ export class BotEngine {
     const kind = post.competitor && !post.shown ? 'competitor' : 'trend';
     await db.query(`INSERT INTO script_requests (user_id, post_id, source, context) VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT (user_id, post_id) DO NOTHING`,
       [user.id, id, kind, JSON.stringify({ company: profile.company_name, niche: profile.niche, subniche: profile.subniche, goals: profile.goals, post: full })]);
-    return this.scriptResult(await scripts.generate(user, { kind, postId: id }));
+    const req: GenRequest = { kind, postId: id };
+    return this.afterGen(user, req, await scripts.generate(user, req), false);
+  }
+
+  /** Результат генерации: при нехватке фактов — вопросы (шаг 'qa'), иначе готовый сценарий. */
+  private async afterGen(user: User, req: GenRequest, res: GenResult, resetStep = true): Promise<Reply[]> {
+    if (res.kind === 'needs_info') { await setDialog(this.deps.db, user.id, 'qa', { req, questions: res.questions }); return this.qaReply(res.questions); }
+    if (resetStep) await setDialog(this.deps.db, user.id, 'menu', {});
+    return this.scriptResult(res);
+  }
+  private qaReply(questions: string[]): Reply[] {
+    return [{ text: `Чтобы не выдумывать факты, уточню до трёх деталей:\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}\n\nОтветьте одним сообщением. Или продолжите без ответов: получится черновик с пометками «[укажите …]».`, buttons: [[b('qa', 'skip', 'Продолжить без ответов')], [b('qa', 'cancel', 'Отмена')]] }];
+  }
+  private reviewButtons(id: number): Button[][] {
+    return [[1, 2, 3, 4, 5].map(n => ({ text: `${n}⭐`, data: `scr|rr:${id}:${n}` })), [{ text: '💬 Комментарий', data: `scr|rc:${id}` }, { text: '✏️ Моя версия', data: `scr|re:${id}` }],
+      [{ text: '👍👎 Удачные/неудачные части', data: `scr|pt:${id}` }, { text: '↔️ Сравнить версии', data: `scr|cmp:${id}` }], [{ text: '⬅️ К сценарию', data: `scr|open:${id}` }]];
   }
 
   private scriptResult(res: GenResult): Reply[] {
+    if (res.kind === 'needs_info') return this.qaReply(res.questions);
     if (res.kind !== 'ok') return [{ text: res.message, buttons: res.kind === 'limit' ? [[b('menu', 'home', '🏠 В меню')]] : undefined }];
     return fullReplies(res.doc, res.scriptId, { synthetic: res.synthetic, version: res.version, free: res.free, reused: res.reused });
   }
@@ -523,6 +592,22 @@ export class BotEngine {
     };
     switch (act) {
       case 'open': return fullReplies(cur.doc, id, o);
+      case 'rv': { const r = await scripts.getReview(user.id, id); return [{ text: `🧪 Отзыв по версии ${cur.version}${r?.rating ? ` · оценка: ${r.rating}⭐` : ''}${r?.comment ? '\nКомментарий сохранён.' : ''}\nЭти оценки сохраняются вместе с моделью, версией промпта и формулой; автоматического обучения на них нет.`, buttons: this.reviewButtons(id) }]; }
+      case 'rr': { const ok = arg ? await scripts.review(user.id, id, { rating: Number(arg) }) : false; return [{ text: ok ? `Оценка ${arg}⭐ сохранена.` : 'Не удалось сохранить оценку.', buttons: this.reviewButtons(id) }]; }
+      case 'rc': return this.go(user, 'rv_comment', { scriptId: id });
+      case 're': return this.go(user, 'rv_edit', { scriptId: id });
+      case 'pt': case 'pg': case 'pb': {
+        if (act !== 'pt' && arg) await scripts.review(user.id, id, { toggle: { part: arg, mark: act === 'pg' ? 'good' : 'bad' } });
+        const r = await scripts.getReview(user.id, id);
+        const rows = ScriptService.parts(cur.doc).map(p => [{ text: `${r?.good.includes(p.key) ? '✅ ' : ''}👍 ${p.title}`, data: `scr|pg:${id}:${p.key}` }, { text: `${r?.bad.includes(p.key) ? '❌ ' : ''}👎`, data: `scr|pb:${id}:${p.key}` }]);
+        return [{ text: 'Отметьте удачные (👍) и неудачные (👎) части. Повторное нажатие снимает отметку.', buttons: [...rows, [{ text: '⬅️ Назад', data: `scr|rv:${id}` }]] }];
+      }
+      case 'cmp': {
+        const c = await scripts.compare(user.id, id);
+        if (!c) return [{ text: 'Сначала сохраните свой вариант («✏️ Моя версия»).', buttons: this.reviewButtons(id) }];
+        const list = (t: string[]) => t.length ? t.slice(0, 6).map(x => `• ${x}`).join('\n') : '—';
+        return [{ text: `↔️ Версия ${c.from} → версия ${c.to}\nСлов: ${c.wordsFrom} → ${c.wordsTo}; без изменений предложений: ${c.same}\n\nУбрано:\n${list(c.removed)}\n\nДобавлено:\n${list(c.added)}`.slice(0, 3900), buttons: this.reviewButtons(id) }];
+      }
       case 'menu': return this.go(user, 'menu', {});
       case 'copy': return [{ text: teleprompter(cur.doc) }, { text: 'Текст выше — сплошной, для телесуфлёра. Нажмите и удерживайте его, чтобы скопировать.', buttons: actionButtons(id) }];
       case 'pub': return [{ text: publication(cur.doc), buttons: actionButtons(id) }];

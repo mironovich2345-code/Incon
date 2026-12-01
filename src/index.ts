@@ -6,12 +6,13 @@ import { createHealthServer } from './health.js';
 import { logError, registerSecrets } from './log.js';
 import { migrate } from './migrations.js';
 import { OfflineProvider } from './providers/offline.js';
+import { parseIds, type PilotConfig } from './pilot.js';
 import { OpenAiProvider } from './providers/openai.js';
 import { OfflineScriptProvider } from './scripts/offline.js';
 import { OpenAiScriptProvider } from './scripts/openai.js';
 import { effectiveTrendseeMode, syntheticAllowed } from './app.js';
 import { syncPreliminary } from './scripts/library.js';
-import { syncMethodology } from './methodology/producer.js';
+import { syncMethodology } from './methodology/bundle.js';
 import { SiteAnalyzer } from './site/analyzer.js';
 import { SafeFetcher } from './site/safeFetch.js';
 import { createBot, sendReplies } from './telegram.js';
@@ -29,6 +30,11 @@ async function main() {
   await syncPreliminary(db);
   await syncMethodology(db);
   const synthetic = syntheticAllowed(config);
+  const pilot: PilotConfig = { enabled: config.PILOT_MODE === 'true', adminIds: parseIds(config.PILOT_ADMIN_IDS), paused: config.PILOT_PAUSED === 'true' };
+  if (pilot.enabled) {
+    if (!pilot.adminIds.size) throw new Error('PILOT_MODE=true требует PILOT_ADMIN_IDS.');
+    await db.query("INSERT INTO plan_limits (plan, key, value) VALUES ('pilot','scripts_per_month',$1), ('pilot','monthly_cost_micro_usd',$2) ON CONFLICT (plan, key) DO UPDATE SET value = EXCLUDED.value", [config.PILOT_SCRIPTS_PER_MONTH, config.PILOT_MONTHLY_COST_MICRO_USD]);
+  }
   // В рабочей среде mock Trendsee отключается: синтетические ролики обычным пользователям не показываются.
   const trendsee = trendseeConfig(config);
   const requested = trendsee.mode;
@@ -38,7 +44,7 @@ async function main() {
   const scriptProvider = config.LLM_PROVIDER === 'openai'
     ? new OpenAiScriptProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_SCRIPT_MODEL ?? config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
     : new OfflineScriptProvider();
-  const services = buildServices({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), adapter, trendsee, globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD, scriptProvider, syntheticAllowed: synthetic });
+  const services = buildServices({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), adapter, trendsee, globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD, scriptProvider, syntheticAllowed: synthetic, pilot });
   const bot = createBot(config.TELEGRAM_BOT_TOKEN, services.engine, db);
   const scheduler = services.scheduler(async (chatId, replies) => { await sendReplies(bot, chatId, replies); });
 

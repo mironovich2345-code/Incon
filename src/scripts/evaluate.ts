@@ -1,53 +1,74 @@
 import type { Lore } from '../lore/types.js';
-import { confirmed } from '../lore/lore.js';
 import type { ScriptDoc } from './types.js';
 import { countWords, stripMarkers, type Violation } from './validate.js';
 
-export const CRITERIA = ['formula', 'positioning', 'naturalness', 'hook', 'facts', 'duration', 'cta', 'no_foreign_facts', 'no_copy'] as const;
-export type Criterion = (typeof CRITERIA)[number];
-export const CRITERIA_TITLES: Record<Criterion, string> = {
-  formula: 'Соответствие формуле', positioning: 'Соответствие позиционированию', naturalness: 'Естественность речи', hook: 'Сила хука',
-  facts: 'Фактическая достоверность', duration: 'Длительность', cta: 'Корректность CTA', no_foreign_facts: 'Нет чужих фактов', no_copy: 'Нет дословного копирования',
-};
-export interface Score { score: number | null; method: 'rule' | 'heuristic' | 'human'; note?: string }
-export type Scores = Record<Criterion, Score>;
-
-const has = (v: Violation[], ...codes: string[]) => v.some(x => codes.includes(x.code));
-const stems = (t: string) => new Set(t.toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я0-9]+/).filter(w => w.length >= 5).map(w => w.slice(0, 5)));
-
 /**
- * Автоматическая оценка. «rule» — проверяемые правила; «heuristic» — грубые эвристики, которые НЕ заменяют оценку человека
- * (естественность, сила хука и соответствие позиционированию окончательно оценивает редактор).
+ * Оценка разделена на два независимых уровня.
+ *  1) ТЕХНИЧЕСКИЕ проверки (структура, факты, ограничения, длительность, CTA, чужие данные, копирование, завершённость) — детерминированные правила: прошло/не прошло.
+ *  2) РЕДАКТОРСКИЕ критерии (хук, естественность, соответствие методологии, соответствие компании, конкретика, оригинальность, пригодность к съёмке, удержание)
+ *     автоматически НЕ оцениваются: машина лишь выставляет предупреждающие флаги-эвристики. Оценку 1–5 ставит человек.
+ * Прохождение технических проверок не подтверждает редакторское качество.
  */
-export function autoScores(doc: ScriptDoc, violations: Violation[], lore: Lore): Scores {
-  const text = stripMarkers(doc.teleprompter);
+export const TECHNICAL = ['structure', 'facts', 'restrictions', 'duration', 'cta', 'foreign_facts', 'copy', 'completeness'] as const;
+export const EDITORIAL = ['hook', 'naturalness', 'methodology', 'company_fit', 'specificity', 'originality', 'shootability', 'retention'] as const;
+export type TechCheck = (typeof TECHNICAL)[number];
+export type EditorialCriterion = (typeof EDITORIAL)[number];
+export const TECH_TITLES: Record<TechCheck, string> = { structure: 'Структура', facts: 'Факты', restrictions: 'Ограничения клиента и безопасность', duration: 'Длительность', cta: 'CTA и обещания', foreign_facts: 'Чужие данные', copy: 'Копирование', completeness: 'Заполненность' };
+export const EDITORIAL_TITLES: Record<EditorialCriterion, string> = { hook: 'Сила хука', naturalness: 'Естественность речи', methodology: 'Соответствие методологии', company_fit: 'Соответствие компании', specificity: 'Конкретика', originality: 'Оригинальность', shootability: 'Пригодность для съёмки', retention: 'Удержание внимания' };
+
+export interface TechnicalResult { checks: Record<TechCheck, { pass: boolean; note?: string }>; pass: boolean }
+export interface EditorialFlag { criterion: EditorialCriterion; note: string }
+export interface Evaluation { technical: TechnicalResult; editorial: { status: 'pending_editor'; flags: EditorialFlag[] } }
+
+const codes = (v: Violation[], ...c: string[]) => v.filter(x => c.includes(x.code));
+const TEMPLATE_PHRASES = ['знаем, с чем сталкиваются', 'без спешки', 'это нормально', 'вот и всё по теме', 'меня часто спрашивают', 'общий принцип такой', 'готовых ответов на все случаи', 'давайте разберёмся', 'скрывают', 'в первую очередь'];
+const GENERIC_OPENERS = /^(меня часто спрашивают|сегодня|в этом видео|вот и всё|вопрос недели)/i;
+const stems = (t: string) => new Set(t.toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я0-9]+/).filter(w => w.length >= 5).map(w => w.slice(0, 5)));
+const norm = (t: string) => t.toLowerCase().replace(/ё/g, 'е');
+
+export function evaluateDoc(doc: ScriptDoc, violations: Violation[], lore: Lore, services: string[] = []): Evaluation {
+  const t = (c: string[], ok: (v: Violation) => string = v => v.message) => { const hit = codes(violations, ...c); return { pass: !hit.length, note: hit.length ? hit.map(ok).join(' ') : undefined }; };
+  const structureOk = Boolean(doc.hook && doc.body.length >= 1 && doc.finale.say && doc.finale.cta);
+  const checks: Record<TechCheck, { pass: boolean; note?: string }> = {
+    structure: { pass: structureOk, note: structureOk ? undefined : 'нет хука, тела или финала с CTA' },
+    facts: t(['invented_number', 'unverified_claim', 'promise']),
+    restrictions: t(['danger', 'banned_phrase', 'injection_echo']),
+    duration: t(['duration']),
+    cta: t(['unconfirmed_offer', 'unconfirmed_codeword']),
+    foreign_facts: t(['foreign_lore_leak', 'foreign_company']),
+    copy: t(['copy']),
+    completeness: { pass: !doc.unfilled?.length, note: doc.unfilled?.length ? `не заполнено: ${doc.unfilled.length}` : undefined },
+  };
+  const technical = { checks, pass: Object.values(checks).every(c => c.pass) };
+
+  const text = stripMarkers(doc.teleprompter); const low = norm(text);
+  const flags: EditorialFlag[] = [];
+  const flag = (criterion: EditorialCriterion, note: string) => flags.push({ criterion, note });
   const sentences = text.split(/(?<=[.!?…])\s+/).filter(Boolean);
   const avg = sentences.length ? countWords(text) / sentences.length : 99;
-  const cliche = violations.filter(v => v.code === 'cliche').length;
-  const nat = Math.max(1, (avg <= 12 ? 5 : avg <= 16 ? 4 : avg <= 20 ? 3 : 2) - Math.min(2, cliche));
-  const hookWords = countWords(doc.hook);
-  const hook = has(violations, 'greeting') ? 1 : Math.min(5, 3 + (/\d|\?|«|»/.test(doc.hook) ? 1 : 0) + (hookWords <= 16 ? 1 : 0) - (hookWords > 22 ? 2 : 0));
-  const pos = [...(lore.fields.positioning ?? []), ...(lore.fields.differentiator ?? [])].filter(i => i.status === 'confirmed').map(i => i.text).join(' ');
-  let posScore: number | null = null;
-  if (pos) { const a = stems(pos), b = stems(doc.teleprompter + ' ' + doc.idea); const n = [...a].filter(x => b.has(x)).length; posScore = n >= 2 ? 5 : n === 1 ? 3 : 2; }
-  const structureOk = doc.body.length >= 1 && Boolean(doc.hook) && Boolean(doc.finale.cta);
-  const formulaOk = structureOk && !has(violations, 'duration');
-  const inDuration = !has(violations, 'duration');
-  const dev = violations.find(v => v.code === 'duration');
-  return {
-    formula: { score: formulaOk ? 5 : structureOk ? 3 : 1, method: 'rule', note: doc.formulaStatus === 'approved' ? 'утверждённая формула' : 'проверка структуры и объёма' },
-    positioning: { score: posScore, method: 'heuristic', note: pos ? 'пересечение слов с позиционированием' : 'позиционирование не заполнено — оценить нельзя' },
-    naturalness: { score: nat, method: 'heuristic', note: `средняя длина фразы ${avg.toFixed(1)} слова` },
-    hook: { score: hook, method: 'heuristic', note: `${hookWords} слов в хуке` },
-    facts: { score: has(violations, 'invented_number', 'unverified_claim', 'danger', 'promise') ? 1 : 5, method: 'rule', note: violations.filter(v => ['invented_number', 'unverified_claim', 'danger', 'promise'].includes(v.code)).map(v => v.message).join(' ') || (doc.missingFacts.length ? `есть незаполненные маркеры: ${doc.missingFacts.length}` : undefined) },
-    duration: { score: inDuration ? 5 : 2, method: 'rule', note: dev?.message ?? `≈${doc.durationSec} с, ${doc.words} слов` },
-    cta: { score: has(violations, 'unconfirmed_offer', 'unconfirmed_codeword') ? 1 : doc.finale.cta ? 5 : 2, method: 'rule' },
-    no_foreign_facts: { score: has(violations, 'foreign_lore_leak', 'foreign_company') ? 1 : 5, method: 'rule' },
-    no_copy: { score: has(violations, 'copy') ? 1 : 5, method: 'rule' },
-  };
+  const hits = TEMPLATE_PHRASES.filter(p => low.includes(p));
+  if (hits.length) flag('naturalness', `шаблонные обороты: ${hits.slice(0, 3).map(h => `«${h}»`).join(', ')}`);
+  if (codes(violations, 'cliche').length) flag('naturalness', 'канцелярские обороты');
+  if (avg > 16) flag('naturalness', `длинные фразы (в среднем ${avg.toFixed(0)} слов)`);
+  const dup = sentences.filter((s, i) => sentences.findIndex(x => norm(x) === norm(s)) !== i).length;
+  const quoted = [...text.matchAll(/«([^»]{6,})»/g)].map(m => norm(m[1]));
+  const topicRepeats = Math.max(0, ...quoted.map(q => quoted.filter(x => x === q).length));
+  if (dup || topicRepeats >= 3) flag('originality', dup ? 'повторяющиеся фразы' : 'тема повторяется в тексте как цитата три и более раз');
+  if (hits.length >= 2) flag('originality', 'выглядит шаблонно: несколько стандартных оборотов');
+  const hookText = norm(doc.hook);
+  if (codes(violations, 'greeting').length) flag('hook', 'начинается с приветствия');
+  if (codes(violations, 'hook_long').length) flag('hook', 'слишком длинный');
+  if (GENERIC_OPENERS.test(doc.hook.trim())) flag('hook', 'общий зачин без интриги');
+  if (!/\d|\?|«|»|!/.test(hookText)) flag('hook', 'нет цифры, вопроса или конкретного образа');
+  const loreStems = stems([...(lore.fields.positioning ?? []), ...(lore.fields.differentiator ?? []), ...(lore.fields.advantages ?? [])].map(i => i.text).concat(services).join(' '));
+  const mine = stems(doc.teleprompter + ' ' + doc.idea);
+  const overlap = [...loreStems].filter(x => mine.has(x)).length;
+  if (loreStems.size && overlap < 2) flag('company_fit', 'в тексте почти нет услуг и позиционирования компании');
+  if (!/\d/.test(text) && overlap < 3) flag('specificity', 'нет цифр и мало конкретики о компании');
+  if (doc.body.filter(b => b.show?.trim()).length < Math.ceil(doc.body.length / 2)) flag('shootability', 'для многих блоков нет подсказки, что показывать');
+  if (!doc.filming.length) flag('shootability', 'нет рекомендаций по съёмке');
+  if (doc.formulaStatus === 'preliminary') flag('methodology', 'использована резервная формула, не авторская методология');
+  if (doc.formulaId && (doc.timing?.words ?? [0, 0])[0] > doc.words) flag('methodology', 'объём ниже диапазона формулы');
+  if (codes(violations, 'duration').length) flag('retention', 'объём не соответствует выбранной длительности');
+  return { technical, editorial: { status: 'pending_editor', flags } };
 }
-export const bannedInLore = (lore: Lore) => confirmed(lore, 'bannedPhrases');
-export const summarize = (s: Scores) => {
-  const vals = CRITERIA.map(c => s[c].score).filter((x): x is number => x !== null);
-  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
-};

@@ -73,6 +73,8 @@ export function validateScript(s: ModelScript, ctx: ValidateCtx): Violation[] {
   const all = [s.title, s.idea, s.hook, ...s.body.flatMap(b => [b.say, b.show]), s.finale.say, s.finale.cta, s.publication.caption, ...s.filming, ...s.visuals].join(' \n ');
   const allowed = norm(ctx.allowedText);
 
+  const open = [...new Set(markers(text))];
+  if (open.length) v.push({ code: 'unfilled_marker', message: `Не заполнено перед съёмкой: ${open.slice(0, 4).join('; ')}${open.length > 4 ? '…' : ''}.` });
   const hookMax = ctx.hookMaxWords ?? 22;
   if (countWords(s.hook) > hookMax) v.push({ code: 'hook_long', message: `Хук длиннее ${hookMax} слов.` });
   if (GREETING.test(s.hook)) v.push({ code: 'greeting', message: 'Сценарий начинается с приветствия.' });

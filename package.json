@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
     "admin": "tsx src/cli/admin.ts",
-    "demo": "tsx src/cli/demo.ts"
+    "demo": "tsx src/cli/demo.ts",
+    "pilot": "tsx src/cli/pilot.ts"
   },
   "repository": {
     "type": "git",

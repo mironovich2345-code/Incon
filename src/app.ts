@@ -5,6 +5,7 @@ import { DailyScheduler, type Deliver } from './scheduler.js';
 import { createAdapter, type TrendseeAdapter } from './trendsee/adapter.js';
 import { CompetitorService } from './trendsee/competitors.js';
 import { DigestService } from './trendsee/digest.js';
+import type { PilotConfig } from './pilot.js';
 import { ScriptService } from './scripts/service.js';
 import type { ScriptProvider } from './scripts/types.js';
 import { TrendseeService, defaultTrendseeConfig, type TrendseeConfig } from './trendsee/service.js';
@@ -20,13 +21,13 @@ export function syntheticAllowed(c: Pick<Config, 'NODE_ENV' | 'ALLOW_SYNTHETIC'>
 /** Эффективный режим Trendsee: mock в рабочей среде отключается, чтобы синтетические ролики не попали к пользователям. */
 export function effectiveTrendseeMode(mode: 'disabled' | 'mock' | 'live', synthetic: boolean): 'disabled' | 'mock' | 'live' { return mode === 'mock' && !synthetic ? 'disabled' : mode; }
 
-export function buildServices(o: { db: Db; analyzer: SiteAnalyzerPort; adapter: TrendseeAdapter | null; trendsee: TrendseeConfig; globalDailyCapMicro: number; now?: () => number; scriptProvider?: ScriptProvider | null; syntheticAllowed?: boolean }) {
+export function buildServices(o: { db: Db; analyzer: SiteAnalyzerPort; adapter: TrendseeAdapter | null; trendsee: TrendseeConfig; globalDailyCapMicro: number; now?: () => number; scriptProvider?: ScriptProvider | null; syntheticAllowed?: boolean; pilot?: PilotConfig }) {
   const trends = new TrendseeService(o.db, o.adapter, o.trendsee, o.now);
   const digest = new DigestService(o.db, trends, o.now);
   const competitors = new CompetitorService(o.db, trends, o.now);
   const scripts = new ScriptService(o.db, o.scriptProvider ?? null, { globalDailyCapMicro: o.globalDailyCapMicro, now: o.now }, o.syntheticAllowed ?? true);
-  const engine = new BotEngine({ db: o.db, analyzer: o.analyzer, globalDailyCapMicro: o.globalDailyCapMicro, now: o.now, digest, competitors, scripts });
-  const scheduler = (deliver: Deliver) => new DailyScheduler(o.db, digest, deliver, o.now);
+  const engine = new BotEngine({ db: o.db, analyzer: o.analyzer, globalDailyCapMicro: o.globalDailyCapMicro, now: o.now, digest, competitors, scripts, pilot: o.pilot });
+  const scheduler = (deliver: Deliver) => new DailyScheduler(o.db, digest, deliver, o.now, o.pilot);
   return { trends, digest, competitors, scripts, engine, scheduler };
 }
 export { createAdapter };
