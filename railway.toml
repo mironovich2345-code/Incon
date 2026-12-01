@@ -1,0 +1,11 @@
+# Конфигурация отдельного сервиса ИИ-сценариста. Файл ничего не создаёт в Railway: он читается только сервисом, который вы сами создали из этого репозитория.
+# Существующий сервис incon-production (Python) не используется и не затрагивается.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+numReplicas = 1

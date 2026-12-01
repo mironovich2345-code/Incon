@@ -1,0 +1,44 @@
+{
+  "name": "rs-01-ai-scriptwriter",
+  "version": "0.1.0",
+  "description": "RS-01: ИИ-сценарист для строительства и производства (Telegram-бот)",
+  "scripts": {
+    "dev": "tsx --env-file-if-exists=.env src/index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "economics": "tsx src/economicsCli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "admin": "tsx src/cli/admin.ts",
+    "demo": "tsx src/cli/demo.ts",
+    "pilot": "tsx src/cli/pilot.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mironovich2345-code/Incon.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mironovich2345-code/Incon/issues"
+  },
+  "homepage": "https://github.com/mironovich2345-code/Incon#readme",
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "grammy": "^1.48.0",
+    "ipaddr.js": "^2.5.0",
+    "pg": "^8.23.1",
+    "robots-parser": "^3.1.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,11 +1,5 @@
+node_modules
+dist
+.git
 .env
-.env.*
-!.env.example
-data/
-.git/
-__pycache__/
-*.pyc
-.pytest_cache/
-.venv/
-tests/
-docs/
+tests
