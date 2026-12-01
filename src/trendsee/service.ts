@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../db.js';
 import { logError } from '../log.js';
-import { TrendseeError, priceFromWallet, walletSchema, type Diag, type Reel, type TrendseeAdapter, type Wallet } from './adapter.js';
+import { getLimits } from '../costs.js';
+import { NON_FINAL, TERMINAL_BAD, TERMINAL_OK, TrendseeError, priceFromWallet, walletSchema, type Diag, type Reel, type TrendseeAdapter, type Wallet } from './adapter.js';
 import { normalizeQuery } from './relevance.js';
 
 export interface TrendseeConfig {
@@ -17,24 +18,29 @@ export interface TrendseeConfig {
   minViews: number;
   freshnessDays: number;
   maxResults: number;
+  /** Пустая выдача кешируется коротко (часы), обновление — не чаще maxRefreshPerDay раз в сутки на запрос (каждое — отдельное платное обращение с новым ключом). */
+  emptyTtlHours: number; maxRefreshPerDay: number;
+  /** Расширенный AI-поиск (50 кредитов) — отдельное разрешение. creditRub — цена кредита в рублях (1 кредит = 0,10 ₽). */
+  allowAiSearch: boolean; creditRub: number;
   /** Только для диагностики: хост адреса провайдера и признак наличия ключа (значения ключа здесь нет). */
   baseHost?: string; keyPresent?: boolean;
 }
 export const defaultTrendseeConfig: TrendseeConfig = {
   mode: 'mock', allowPaid: false, allowCache: false, dailyCreditsCap: 400, monthlyCreditsCap: 10000,
-  cacheTtlHours: 24, spyTtlHours: 6, minViews: 5000, freshnessDays: 30, maxResults: 12,
+  cacheTtlHours: 24, spyTtlHours: 6, minViews: 10_000, freshnessDays: 90, maxResults: 12, emptyTtlHours: 6, maxRefreshPerDay: 2, allowAiSearch: false, creditRub: 0.1,
 };
 
 export interface PostRow {
   id: number; url: string | null; account: string | null; caption: string | null; taken_at: string | null;
   views: number | null; likes: number | null; comments: number | null; subscribers: number | null; evidence_reason: string | null;
+  viral_coef?: number | null; transcript?: string | null; context_status?: string | null; reshares?: number | null;
 }
-export type Unavailable = 'disabled' | 'live_not_approved' | 'budget' | 'balance' | 'rate_limit' | 'provider_error' | 'busy' | 'price_unknown' | 'not_found' | 'auth' | 'network' | 'bad_request' | 'format';
+export type Unavailable = 'disabled' | 'live_not_approved' | 'budget' | 'balance' | 'rate_limit' | 'provider_error' | 'busy' | 'price_unknown' | 'not_found' | 'auth' | 'network' | 'bad_request' | 'format' | 'refresh_limit' | 'ai_disabled';
 export type SearchOutcome =
-  | { kind: 'ok'; posts: PostRow[]; fromCache: boolean; stale: boolean; credits: number; key: string }
+  | { kind: 'ok'; posts: PostRow[]; fromCache: boolean; stale: boolean; credits: number; key: string; meta?: Record<string, any> }
   | { kind: 'unavailable'; reason: Unavailable; retryAfterSec?: number };
 
-const POST_COLS = 'id::int AS id, url, account, caption, taken_at, views, likes, comments, subscribers, evidence_reason';
+const POST_COLS = 'id::int AS id, url, account, caption, taken_at, views, likes, comments, subscribers, evidence_reason, viral_coef, transcript, context_status, reshares';
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const uuidFrom = (s: string) => { const h = createHash('sha256').update(s).digest('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`; };
 
@@ -149,14 +155,15 @@ export class TrendseeService {
     const ids: number[] = [];
     for (const r of reels) {
       const [row] = await q.query<{ id: number }>(
-        `INSERT INTO trend_posts (provider_post_id, mode, url, account, caption, taken_at, views, likes, comments, subscribers, evidence_reason)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        `INSERT INTO trend_posts (provider_post_id, mode, url, account, caption, taken_at, views, likes, comments, subscribers, evidence_reason, viral_coef, transcript, context_status, reshares, preview_url)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          ON CONFLICT (mode, provider_post_id) DO UPDATE SET views = EXCLUDED.views, likes = EXCLUDED.likes, comments = EXCLUDED.comments,
-           subscribers = COALESCE(EXCLUDED.subscribers, trend_posts.subscribers), fetched_at = now()
+           subscribers = COALESCE(EXCLUDED.subscribers, trend_posts.subscribers), viral_coef = COALESCE(EXCLUDED.viral_coef, trend_posts.viral_coef),
+           transcript = COALESCE(EXCLUDED.transcript, trend_posts.transcript), context_status = COALESCE(EXCLUDED.context_status, trend_posts.context_status), fetched_at = now()
          RETURNING id::int AS id`,
         [r.post_id, this.cfg.mode, r.social_url ?? null, extra.account ?? r.blogger_username ?? null, (r.caption ?? r.caption_excerpt ?? null)?.slice(0, 500) ?? null,
           r.taken_at && !Number.isNaN(Date.parse(r.taken_at)) ? r.taken_at : null, r.play_count ?? null, r.like_count ?? null, r.comment_count ?? null,
-          extra.subscribers ?? null, r.evidence_reason ?? null]);
+          extra.subscribers ?? r.subscribers_count ?? null, r.evidence_reason ?? null, r.viral_coef ?? null, r.transcription_excerpt?.slice(0, 600) ?? null, r.context_status ?? null, r.reshare_count ?? null, r.preview_url ?? null]);
       ids.push(row.id);
     }
     return [...new Set(ids)];
@@ -169,8 +176,8 @@ export class TrendseeService {
   }
 
   private async cacheRow(key: string) {
-    const [row] = await this.db.query<{ payload: number[]; fresh: boolean; status: string; credits: number }>(
-      "SELECT payload, (status = 'ready' AND expires_at > now()) AS fresh, status, credits FROM trend_cache WHERE cache_key = $1", [key]);
+    const [row] = await this.db.query<{ payload: number[]; fresh: boolean; status: string; credits: number; meta: Record<string, any> | null; attempts: number }>(
+      "SELECT payload, (status = 'ready' AND expires_at > now()) AS fresh, status, credits, meta, attempts FROM trend_cache WHERE cache_key = $1", [key]);
     return row;
   }
   private async serveCache(key: string, userId: number | null, op: string, stale: boolean): Promise<SearchOutcome | null> {
@@ -179,13 +186,14 @@ export class TrendseeService {
     if (!stale && !row.fresh) return null;
     await this.db.query('UPDATE trend_cache SET hits = hits + 1 WHERE cache_key = $1', [key]);
     await this.record({ kind: 'cache_hit', op, userId, cacheKey: key });
-    return { kind: 'ok', posts: await this.postsByIds(row.payload), fromCache: true, stale: !row.fresh, credits: 0, key };
+    return { kind: 'ok', posts: await this.postsByIds(row.payload), fromCache: true, stale: !row.fresh, credits: 0, key, meta: row.meta ?? undefined };
   }
 
   /** Общий поиск трендов: один платный запрос на нормализованный запрос независимо от числа пользователей. */
-  async search(userId: number, queryText: string): Promise<SearchOutcome> {
+  async search(userId: number, queryText: string, opts: { days?: number } = {}): Promise<SearchOutcome> {
     const query = normalizeQuery(queryText);
-    const key = `trend:${this.cfg.mode}:${query}:${this.cfg.freshnessDays}d:${this.cfg.minViews}`; // режим в ключе: mock-данные не попадут в live
+    const days = opts.days ?? this.cfg.freshnessDays;
+    const key = `trend:${this.cfg.mode}:${query}:${days}d:${this.cfg.minViews}`; // режим в ключе: mock-данные не попадут в live
     const hit = await this.serveCache(key, userId, 'evidence_research', false);
     if (hit) return hit;
     const stale = async (reason: Unavailable, retryAfterSec?: number): Promise<SearchOutcome> =>
@@ -221,20 +229,35 @@ export class TrendseeService {
       if (quoted === null) { await unlock(); return stale('price_unknown'); }
       if (wallet.available_balance < quoted) { await this.block('balance', 6 * 3600); await unlock(); return stale('balance', 6 * 3600); }
       await this.reconcileStale();
-      const idem = await this.idemFor(key, uuidFrom(`evidence:${key}:${new Date(this.now()).toISOString().slice(0, 10)}`));
+      // Контролируемое обновление: повтор того же запроса после истечения короткого срока пустой выдачи — это НОВОЕ платное обращение
+      // (новый ключ идемпотентности), поэтому оно ограничено maxRefreshPerDay в сутки; ключ того же «номера попытки» не списывается дважды.
+      const day = new Date(this.now()).toISOString().slice(0, 10);
+      const prev = await this.cacheRow(key);
+      const attemptToday = prev?.meta?.attemptDay === day ? prev.attempts : 0;
+      if (attemptToday >= this.cfg.maxRefreshPerDay) { await unlock(); return stale('refresh_limit'); }
+      const idem = await this.idemFor(key, uuidFrom(`evidence:${key}:${day}:${attemptToday}`));
       const op = await this.reserve({ op: 'evidence_research', userId, cacheKey: key, idem, quoted });
       if (op === 'budget') { await unlock(); return stale('budget'); }
       if (op === 'duplicate') { await unlock(); return stale('busy', 30); }
       try {
-        const res = await this.adapter!.evidence({ query, max_results: this.cfg.maxResults, freshness_days: this.cfg.freshnessDays, min_views: this.cfg.minViews }, idem);
+        const res = await this.adapter!.evidence({ query, max_results: this.cfg.maxResults, freshness_days: days, min_views: this.cfg.minViews }, idem);
+        // Неуспешный или нефинальный статус — не «пустая выдача». Платный POST мог быть принят, поэтому расход остаётся неподтверждённым.
+        if (res.status !== TERMINAL_OK) {
+          throw new TrendseeError(502, undefined, { kind: 'provider_error', status: 200, code: `status_${res.status}`, message: `операция завершилась статусом «${res.status}», а не «succeeded»`, path: '/v1/evidence-research', bodyKind: 'json' }, 'maybe');
+        }
         await this.settle(op, 'done', res.price_units);
         await this.supersede(idem);
         await this.invalidateWallet();
         const ids = await this.db.tx(q => this.storePosts(q, res.items));
+        const empty = res.items.length === 0;
+        const meta = { status: res.status, candidate_count: res.candidate_count ?? null, result_count: res.result_count ?? null, returned: res.items.length, stored: ids.length, searched_queries: res.searched_queries ?? [query],
+          evidence_level: res.evidence_level ?? null, independent_authors: res.independent_authors ?? null, days, minViews: this.cfg.minViews, credits: res.price_units, attemptDay: day, at: new Date(this.now()).toISOString(),
+          mismatch: res.result_count != null && res.result_count !== res.items.length };
         await this.db.query(
           `UPDATE trend_cache SET status = 'ready', payload = $2::jsonb, fetched_at = now(), expires_at = now() + ($3 || ' hours')::interval,
-             credits = credits + $4, lock_until = NULL, retry_after = NULL WHERE cache_key = $1`, [key, JSON.stringify(ids), String(this.cfg.cacheTtlHours), res.price_units]);
-        return { kind: 'ok', posts: await this.postsByIds(ids), fromCache: false, stale: false, credits: res.price_units, key };
+             credits = credits + $4, lock_until = NULL, retry_after = NULL, meta = $5::jsonb, attempts = $6, empty = $7 WHERE cache_key = $1`,
+          [key, JSON.stringify(ids), String(empty ? this.cfg.emptyTtlHours : this.cfg.cacheTtlHours), res.price_units, JSON.stringify(meta), attemptToday + 1, empty]);
+        return { kind: 'ok', posts: await this.postsByIds(ids), fromCache: false, stale: false, credits: res.price_units, key, meta };
       } catch (error) {
         const info = this.handleError(error);
         await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? quoted : 0, error instanceof TrendseeError ? error.status : 503, error);
@@ -274,9 +297,137 @@ export class TrendseeService {
     const sum = async (since: string) => Number((await this.db.query<{ s: number }>(`SELECT COALESCE(SUM(GREATEST(credits, CASE WHEN status IN ('reserved','unconfirmed') THEN credits_quoted ELSE 0 END)),0)::float8 AS s FROM trendsee_ops WHERE kind = 'api' AND status IN ('reserved','done','unconfirmed') AND mode = $1 AND created_at >= date_trunc('${since}', now())`, [cfg.mode]))[0].s);
     out.spent = { day: await sum('day'), month: await sum('month') };
     out.unconfirmed = (await this.db.query<{ n: number; c: number }>("SELECT count(*)::int AS n, COALESCE(sum(credits_quoted),0)::int AS c FROM trendsee_ops WHERE kind = 'api' AND status IN ('reserved','unconfirmed')"))[0];
-    out.recent = await this.db.query("SELECT id::int AS id, op, status, credits_quoted AS quoted, credits, http_status, error_kind, to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS at FROM trendsee_ops WHERE kind = 'api' ORDER BY id DESC LIMIT 8");
+    out.recent = await this.db.query("SELECT id::int AS id, op, status, credits_quoted AS quoted, credits, http_status, error_kind, diag->>'code' AS code, to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS at FROM trendsee_ops WHERE kind = 'api' ORDER BY id DESC LIMIT 8");
+    out.errors = await this.db.query("SELECT error_kind, diag->>'code' AS code, diag->'fields' AS fields, http_status, to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS at FROM trendsee_ops WHERE kind = 'api' AND error_kind IS NOT NULL ORDER BY id DESC LIMIT 3");
+    out.cache = await this.db.query("SELECT query_text AS q, empty, attempts, meta, to_char(expires_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS exp FROM trend_cache WHERE cache_key LIKE 'trend:%' ORDER BY fetched_at DESC NULLS LAST LIMIT 6");
+    out.ai = await this.db.query("SELECT status, count(*)::int AS n, COALESCE(sum(result_count),0)::int AS res FROM ai_searches GROUP BY status");
+    out.creditRub = cfg.creditRub;
+    out.posts = (await this.db.query<{ n: number }>('SELECT count(*)::int AS n FROM trend_posts WHERE mode = $1', [cfg.mode]))[0].n;
     return out;
   }
+
+  // ---------- бюджет (чтение) ----------
+  async spent(since: 'day' | 'month'): Promise<number> {
+    return Number((await this.db.query<{ s: number }>(`SELECT COALESCE(SUM(GREATEST(credits, CASE WHEN status IN ('reserved','unconfirmed') THEN credits_quoted ELSE 0 END)),0)::float8 AS s FROM trendsee_ops WHERE kind = 'api' AND status IN ('reserved','done','unconfirmed') AND mode = $1 AND created_at >= date_trunc('${since}', now())`, [this.cfg.mode]))[0].s);
+  }
+  /** Сколько кредитов ещё можно потратить по суточному и месячному лимитам (лимиты не меняются кодом). */
+  async remaining() { const [d, m] = [await this.spent('day'), await this.spent('month')]; return { day: Math.max(0, this.cfg.dailyCreditsCap - d), month: Math.max(0, this.cfg.monthlyCreditsCap - m), spentDay: d, spentMonth: m }; }
+
+  // ---------- расширенный AI-поиск (платный, асинхронный) ----------
+  /** AI-поиск разрешён отдельным флагом поверх разрешения платных операций. */
+  aiEnabled(): boolean { return this.cfg.allowAiSearch && this.available().ok && this.adapter !== null; }
+  aiQueryKey(query: string) { return `ai:${this.cfg.mode}:${normalizeQuery(query)}:RU:${new Date(this.now()).toISOString().slice(0, 10)}`; }
+
+  /** Предпросмотр без списаний: цена из кошелька, баланс, остаток бюджета, можно ли использовать уже готовый результат. */
+  async aiPreview(user: { id: number; plan: string }, query: string): Promise<
+    | { ok: true; query: string; quote: number; rub: number; balance: number; remaining: { day: number; month: number }; reuse: 'none' | 'ready' | 'running'; userLimit: number; usedToday: number }
+    | { ok: false; reason: Unavailable; message: string; quote?: number; remaining?: { day: number; month: number }; balance?: number }> {
+    if (!this.cfg.allowAiSearch) return { ok: false, reason: 'ai_disabled', message: 'Расширенный AI-поиск не включён владельцем.' };
+    const av = this.available(); if (!av.ok) return { ok: false, reason: av.reason, message: 'Источник трендов недоступен.' };
+    const block = await this.blocked(); if (block) return { ok: false, reason: block.reason, message: `Источник временно недоступен (${block.reason}).` };
+    const key = this.aiQueryKey(query);
+    const [row] = await this.db.query<{ status: string; completed_at: string | null }>('SELECT status, completed_at FROM ai_searches WHERE query_key = $1', [key]);
+    const reuse = row?.status === 'succeeded' ? 'ready' : row && ['creating', 'queued', 'waiting_for_capacity', 'running'].includes(row.status) ? 'running' : 'none';
+    const limits = await getLimits(this.db, user.plan, user.id);
+    const userLimit = limits.ai_searches_per_day ?? 1;
+    const [{ n }] = await this.db.query<{ n: number }>("SELECT count(*)::int AS n FROM ai_search_waiters WHERE user_id = $1 AND created_at >= date_trunc('day', now())", [user.id]);
+    const w = await this.walletOrFail();
+    if ('fail' in w) return { ok: false, reason: w.fail, message: 'Не удалось получить цену и баланс у поставщика.' };
+    const quote = priceFromWallet(w.wallet, 'ai_search');
+    if (quote === null) return { ok: false, reason: 'price_unknown', message: 'Поставщик не сообщил цену AI-поиска.' };
+    const remaining = await this.remaining();
+    const base = { quote, remaining, balance: w.wallet.available_balance };
+    if (n >= userLimit) return { ok: false, reason: 'refresh_limit', message: `Лимит AI-поисков на сегодня исчерпан (${userLimit}).`, ...base };
+    if (reuse === 'none') {
+      if (w.wallet.available_balance < quote) return { ok: false, reason: 'balance', message: `Баланса у поставщика не хватает: нужно ${quote}, доступно ${w.wallet.available_balance} кредитов.`, ...base };
+      if (remaining.day < quote) return { ok: false, reason: 'budget', message: `Суточный бюджет исчерпан: осталось ${remaining.day} из ${this.cfg.dailyCreditsCap} кредитов, AI-поиск стоит ${quote}.`, ...base };
+      if (remaining.month < quote) return { ok: false, reason: 'budget', message: `Месячный бюджет исчерпан: осталось ${remaining.month} из ${this.cfg.monthlyCreditsCap} кредитов, AI-поиск стоит ${quote}.`, ...base };
+    }
+    return { ok: true, query, quote: reuse === 'none' ? quote : 0, rub: (reuse === 'none' ? quote : 0) * this.cfg.creditRub, balance: w.wallet.available_balance, remaining, reuse, userLimit, usedToday: n };
+  }
+
+  /** Запуск после подтверждения пользователем. Один и тот же запрос в сутки — одна платная операция на всех; повтор с тем же ключом не тарифицируется. */
+  async startAiSearch(user: { id: number; plan: string }, query: string): Promise<{ kind: 'started' | 'attached' | 'ready'; searchId: number; postIds?: number[] } | { kind: 'unavailable'; reason: Unavailable; message: string }> {
+    const pre = await this.aiPreview(user, query);
+    if (!pre.ok) return { kind: 'unavailable', reason: pre.reason, message: pre.message };
+    const key = this.aiQueryKey(query);
+    const attach = async (id: number) => { await this.db.query('INSERT INTO ai_search_waiters (search_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, user.id]); };
+    const [existing] = await this.db.query<{ id: number; status: string; results: number[] | null }>('SELECT id::int AS id, status, results FROM ai_searches WHERE query_key = $1', [key]);
+    if (existing) {
+      await attach(existing.id);
+      if (existing.status === 'succeeded') return { kind: 'ready', searchId: existing.id, postIds: existing.results ?? [] };
+      if (['failed', 'canceled', 'timeout', 'error'].includes(existing.status)) return { kind: 'unavailable', reason: 'provider_error', message: 'Сегодняшний AI-поиск по этому запросу уже завершился неудачей; повторная платная попытка возможна завтра.' };
+      return { kind: 'attached', searchId: existing.id };
+    }
+    const [row] = await this.db.query<{ id: number }>("INSERT INTO ai_searches (query_key, query, mode, created_by) VALUES ($1,$2,$3,$4) ON CONFLICT (query_key) DO NOTHING RETURNING id::int AS id", [key, query, this.cfg.mode, user.id]);
+    if (!row) { const [e] = await this.db.query<{ id: number }>('SELECT id::int AS id FROM ai_searches WHERE query_key = $1', [key]); await attach(e.id); return { kind: 'attached', searchId: e.id }; }
+    const idem = uuidFrom(`ai-search:${key}`);
+    const op = await this.reserve({ op: 'ai_search', userId: user.id, cacheKey: key, idem, quoted: pre.quote });
+    if (op === 'budget' || op === 'duplicate') {
+      await this.db.query('DELETE FROM ai_searches WHERE id = $1', [row.id]);
+      return { kind: 'unavailable', reason: op === 'budget' ? 'budget' : 'busy', message: op === 'budget' ? 'Бюджет на платные операции исчерпан.' : 'Такой AI-поиск уже выполняется.' };
+    }
+    try {
+      const r = await this.adapter!.aiSearchCreate(query, ['RU'], idem);
+      await this.settle(op, 'done', r.price_units);
+      await this.invalidateWallet();
+      await this.db.query("UPDATE ai_searches SET provider_id = $2, status = $3, price_units = $4, op_id = $5, error_code = $6 WHERE id = $1", [row.id, r.id, r.status, r.price_units, op, r.error_code ?? null]);
+      await attach(row.id);
+      return { kind: 'started', searchId: row.id };
+    } catch (error) {
+      const info = this.handleError(error);
+      await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? pre.quote : 0, error instanceof TrendseeError ? error.status : 503, error);
+      await this.logFailure('trendsee.ai_search', error, { op: 'ai_search' });
+      if (info.block) await this.block(info.reason, info.block);
+      // Повтор в тот же день запрещён ключом запроса, если провайдер мог принять операцию; при заведомом отказе строку можно освободить.
+      if (error instanceof TrendseeError && error.charged === 'no') await this.db.query('DELETE FROM ai_searches WHERE id = $1', [row.id]);
+      else await this.db.query("UPDATE ai_searches SET status = 'error', last_error = $2 WHERE id = $1", [row.id, info.reason]);
+      return { kind: 'unavailable', reason: info.reason, message: 'Не удалось запустить AI-поиск.' };
+    }
+  }
+
+  /** Опрос незавершённых AI-поисков (бесплатный GET). Возвращает завершившиеся с ожидающими пользователями. */
+  async pollAiSearches(): Promise<{ searchId: number; status: string; postIds: number[]; errorCode: string | null; users: { userId: number; chatId: number }[] }[]> {
+    if (!this.adapter || !this.available().ok) return [];
+    const rows = await this.db.query<{ id: number; provider_id: string; status: string; created_at_secs: number; op_id: number | null }>(
+      `SELECT id::int AS id, provider_id, status, extract(epoch FROM (now() - created_at))::int AS created_at_secs, op_id::int AS op_id FROM ai_searches
+       WHERE provider_id IS NOT NULL AND status IN ('queued','waiting_for_capacity','running','creating') AND (polled_at IS NULL OR polled_at < now()) ORDER BY id LIMIT 5`);
+    for (const r of rows) {
+      try {
+        const st = await this.adapter.aiSearchGet(r.provider_id);
+        let status = st.status;
+        let ids: number[] | null = null;
+        if (status === TERMINAL_OK) {
+          // Результаты читаются страницами (limit ≤ 30, непрозрачный cursor); читаем не более трёх страниц.
+          const items: Reel[] = []; let cursor: string | undefined;
+          for (let page = 0; page < 3; page++) { const pg = await this.adapter.aiSearchResults(r.provider_id, cursor); items.push(...pg.items); cursor = pg.next_cursor ?? undefined; if (!cursor) break; }
+          ids = await this.db.tx(q => this.storePosts(q, items));
+        }
+        if (!ids && NON_FINAL.includes(status) && r.created_at_secs > 20 * 60) {  // поиск не завершился за 20 минут: расход остаётся неподтверждённым
+          status = 'timeout';
+          if (r.op_id) await this.db.query("UPDATE trendsee_ops SET status = 'unconfirmed', error_kind = 'ai_timeout' WHERE id = $1 AND status = 'done'", [r.op_id]);
+        }
+        if (TERMINAL_BAD.includes(status) && r.op_id) await this.db.query("UPDATE trendsee_ops SET error_kind = $2 WHERE id = $1", [r.op_id, `ai_${status}`]);
+        await this.db.query("UPDATE ai_searches SET status = $2, result_count = $3, error_code = $4, results = COALESCE($5::jsonb, results), polled_at = now() + interval '8 seconds', completed_at = CASE WHEN $2 IN ('succeeded','failed','canceled','timeout') THEN now() ELSE completed_at END WHERE id = $1",
+          [r.id, status, st.result_count, st.error_code ?? null, ids ? JSON.stringify(ids) : null]);
+      } catch (error) {
+        const wait = error instanceof TrendseeError && error.diag.kind === 'rate_limit' ? (error.retryAfter ?? 30) : 30;
+        await this.db.query("UPDATE ai_searches SET polled_at = now() + ($2 || ' seconds')::interval, last_error = $3 WHERE id = $1", [r.id, String(wait), error instanceof TrendseeError ? error.diag.kind : 'unknown']);
+        await this.logFailure('trendsee.ai_poll', error, { searchId: r.id });
+      }
+    }
+    // Завершённые поиски с ещё не уведомлёнными пользователями.
+    const done = await this.db.query<{ id: number; status: string; results: number[] | null; error_code: string | null }>(
+      `SELECT DISTINCT s.id::int AS id, s.status, s.results, s.error_code FROM ai_searches s JOIN ai_search_waiters w ON w.search_id = s.id
+       WHERE s.status IN ('succeeded','failed','canceled','timeout') AND NOT w.notified ORDER BY s.id LIMIT 10`);
+    const out = [];
+    for (const d of done) {
+      const users = await this.db.query<{ user_id: number; chat_id: number }>('SELECT w.user_id::int AS user_id, u.chat_id::float8 AS chat_id FROM ai_search_waiters w JOIN users u ON u.id = w.user_id WHERE w.search_id = $1 AND NOT w.notified', [d.id]);
+      out.push({ searchId: d.id, status: d.status, postIds: d.results ?? [], errorCode: d.error_code, users: users.map(u => ({ userId: u.user_id, chatId: Number(u.chat_id) })) });
+    }
+    return out;
+  }
+  async markAiNotified(searchId: number, userId: number) { await this.db.query('UPDATE ai_search_waiters SET notified = true WHERE search_id = $1 AND user_id = $2', [searchId, userId]); }
 
   // ---------- конкуренты ----------
   /** Подключает публичный аккаунт на уровне ключа провайдера один раз для всех пользователей. */

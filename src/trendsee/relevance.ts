@@ -10,16 +10,19 @@ const SUB_CATEGORY: Record<string, CategoryId> = {
   houses: 'homes', frame: 'homes', design: 'homes', repair: 'repair', roof: 'repair', engineering: 'engineering',
   furniture: 'production', metal: 'production', windows: 'production', concrete: 'production', wood: 'production', materials: 'materials',
 };
-/** Базовые запросы по поднишам: фиксированные и общие для всех клиентов, чтобы кеш работал. */
+/**
+ * Общие запросы по поднишам: фиксированные и одинаковые для всех клиентов (общий кеш, без персональных данных). Формулировки — живая лексика
+ * ниши, а не названия категорий. Услуги конкретной компании учитываются при ранжировании и фильтрации, а не в платных запросах.
+ */
 const SUB_QUERY: Record<string, string> = {
-  houses: 'строительство частных домов', frame: 'каркасные дома и бани', repair: 'ремонт и отделка квартир', roof: 'кровля и фасады дома',
-  engineering: 'инженерные системы дома отопление водоснабжение', design: 'проектирование и архитектура домов',
-  furniture: 'производство мебели на заказ', metal: 'металлоконструкции изготовление и монтаж', windows: 'производство окон и дверей',
-  concrete: 'бетон и железобетонные изделия производство', wood: 'деревообработка и столярное производство', materials: 'строительные материалы',
+  houses: 'строительство частных домов под ключ', frame: 'каркасный дом строительство баня', repair: 'ремонт квартиры под ключ отделка', roof: 'монтаж кровли и фасад дома',
+  engineering: 'отопление водоснабжение электрика в частном доме', design: 'проект дома архитектура планировка', furniture: 'мебель на заказ изготовление кухни шкафы',
+  metal: 'металлоконструкции изготовление сварка металл', windows: 'пластиковые окна двери установка производство', concrete: 'бетон железобетонные изделия завод производство',
+  wood: 'столярная мастерская деревообработка изделия из дерева', materials: 'строительные материалы обзор выбор',
 };
 const CATEGORY_QUERY: Record<CategoryId, string> = {
-  homes: 'как строят дом', repair: 'ремонт и отделка', production: 'производство цех на заказ',
-  materials: 'строительные материалы обзор', engineering: 'инженерные системы монтаж',
+  homes: 'как строят дом этапы стройки', repair: 'ремонт и отделка помещений', production: 'производство цех изготовление на заказ',
+  materials: 'строительные материалы обзор сравнение', engineering: 'инженерные системы монтаж отопление вентиляция',
 };
 
 export const normalizeQuery = (q: string) => q.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -73,4 +76,39 @@ export function hypothesis(caption: string | null): string {
   ];
   const hit = rules.find(([re]) => re.test(t));
   return hit ? `Гипотеза (не проверена): ${hit[1]}. Реальную причину популярности мы не знаем.` : 'Гипотеза не сформирована: по подписи недостаточно данных.';
+}
+
+// ---------- релевантность найденных публикаций ----------
+/** Лексика категорий: префиксы (≥4 букв) и точные короткие слова. Нужна, чтобы не показывать публикации не по теме ради заполнения подборки. */
+const VOCAB: Record<CategoryId, { prefixes: string[]; exact: string[] }> = {
+  homes: { prefixes: ['строител', 'строит', 'стройк', 'каркас', 'фундамент', 'кровл', 'коттедж', 'застрой', 'бригад', 'участок', 'отделк', 'брус', 'газобетон', 'ипотек', 'проект'], exact: ['дом', 'дома', 'доме', 'домов', 'баня', 'бани', 'бане', 'стен', 'стена'] },
+  repair: { prefixes: ['ремонт', 'отделк', 'плитк', 'штукатур', 'обои', 'потол', 'ламинат', 'стяжк', 'сантехник', 'демонтаж', 'перепланир', 'квартир', 'дизайн', 'интерьер'], exact: ['пол', 'полы', 'кухня', 'кухни'] },
+  production: { prefixes: ['производств', 'изготовл', 'станок', 'станк', 'завод', 'заготовк', 'свар', 'металл', 'мебел', 'раскро', 'сборк', 'лазер', 'чпу', 'оборудован', 'деталь', 'детал'], exact: ['цех', 'цеха', 'цеху', 'заказ'] },
+  materials: { prefixes: ['материал', 'кирпич', 'бетон', 'газоблок', 'пеноблок', 'утеплител', 'цемент', 'гипсокартон', 'фасад', 'плитк', 'доск', 'пиломатериал'], exact: [] },
+  engineering: { prefixes: ['отоплен', 'водоснабж', 'электрик', 'вентиляц', 'канализац', 'котел', 'котёл', 'насос', 'скважин', 'септик', 'теплый', 'тёплый', 'кондиционер'], exact: [] },
+};
+const tokens = (t: string) => t.toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я0-9]+/).filter(Boolean);
+export interface Relevance { ok: boolean; matched: string[]; reason: 'keywords' | 'verified' | 'no_text' | 'off_topic' }
+export function judgeRelevance(profile: Profile, post: { caption?: string | null; transcript?: string | null; context_status?: string | null }): Relevance {
+  const text = `${post.caption ?? ''} ${post.transcript ?? ''}`.trim();
+  const toks = tokens(text);
+  const cat = VOCAB[categoryOf(profile)];
+  const own = profileKeywords(profile).map(w => w.replace(/ё/g, 'е').slice(0, 5));
+  const matched = new Set<string>();
+  for (const t of toks) {
+    for (const p of cat.prefixes) if (t.startsWith(p.replace(/ё/g, 'е'))) matched.add(p);
+    if (cat.exact.includes(t)) matched.add(t);
+    for (const k of own) if (k.length >= 4 && t.startsWith(k)) matched.add(k);
+  }
+  if (matched.size) return { ok: true, matched: [...matched].slice(0, 5), reason: 'keywords' };
+  // «verified» от провайдера — лексический сигнал совпадения с запросом: допускаем, только если у публикации есть хоть какой-то текст.
+  if (post.context_status === 'verified' && text) return { ok: true, matched: [], reason: 'verified' };
+  return { ok: false, matched: [], reason: text ? 'off_topic' : 'no_text' };
+}
+
+/** Запрос для расширенного AI-поиска: лексика ниши + реальные услуги компании (без названия компании и персональных данных), до 300 символов. */
+export function aiQueryFor(p: Profile): string {
+  const base = SUB_QUERY[p.subniche ?? ''] ?? CATEGORY_QUERY[categoryOf(p)];
+  const services = p.knowledge.facts.filter(f => f.category === 'services' || f.category === 'products').map(f => f.text.replace(/[^\p{L}\p{N}\s-]/gu, ' ').replace(/\s+/g, ' ').trim()).filter(t => t.length >= 4 && t.length <= 60).slice(0, 2);
+  return normalizeQuery([base, ...services].join(' ')).slice(0, 300);
 }

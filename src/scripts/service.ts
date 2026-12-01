@@ -101,15 +101,16 @@ export class ScriptService {
       return { source: { kind: 'manual', level: req.level, text, url: req.url?.slice(0, 300) ?? null }, topic: '', points: [], error: text.length < 20 ? 'Вставьте текст подлиннее: хотя бы пару предложений описания или расшифровки.' : undefined };
     }
     // Ролик можно использовать, только если он показан этому пользователю (подборка) или принадлежит аккаунту из его списка конкурентов.
-    const [post] = await this.db.query<{ id: number; url: string | null; account: string | null; caption: string | null; views: number | null; ok: boolean }>(
-      `SELECT p.id::int AS id, p.url, p.account, p.caption, p.views,
+    const [post] = await this.db.query<{ id: number; url: string | null; account: string | null; caption: string | null; views: number | null; ok: boolean; transcript: string | null }>(
+      `SELECT p.id::int AS id, p.url, p.account, p.caption, p.views, p.transcript,
          (EXISTS (SELECT 1 FROM digest_items d WHERE d.user_id = $1 AND d.post_id = p.id) OR EXISTS (SELECT 1 FROM competitors c WHERE c.user_id = $1 AND c.username = p.account)) AS ok
        FROM trend_posts p WHERE p.id = $2`, [user.id, req.postId]);
     if (!post || !post.ok) return { source: { kind: req.kind, level: 'none', text: '' }, topic: '', points: [], error: 'Этот ролик недоступен для вашего профиля.' };
     const transcript = post.url ? await this.transcripts.getTranscript(post.url).catch(() => null) : null;
-    const rawText = transcript ?? post.caption ?? '';
+    // Фрагмент расшифровки от поставщика (transcription_excerpt) лучше подписи: уровень источника — «транскрипция» (фрагмент).
+    const rawText = transcript ?? [post.transcript, post.caption].filter(Boolean).join('\n') ?? '';
     const text = neutralizeInjection(rawText).text.slice(0, 1500);
-    const level: SourceLevel = transcript ? 'transcript' : text.length >= 20 ? 'description' : 'metadata';
+    const level: SourceLevel = transcript || post.transcript ? 'transcript' : text.length >= 20 ? 'description' : 'metadata';
     return { source: { kind: req.kind, level, text, account: post.account, url: post.url, views: post.views, postId: post.id }, topic: '', points: [] };  // тема — своя ниша клиента: чужая подпись служит только вдохновением и подбором формулы, но не цитируется
   }
 

@@ -26,8 +26,11 @@ export function cardText(profile: Profile, p: PostRow, index: number, total: num
   if (p.likes != null) stats.push(`❤ ${fmt(p.likes)}`);
   if (p.comments != null) stats.push(`💬 ${fmt(p.comments)}`);
   lines.push(stats.length ? stats.join(' · ') : 'Показатели недоступны');
+  // Приоритет — показатель поставщика (viral_coef); иначе собственный расчёт по просмотрам и числу подписчиков; иначе честное «нет данных».
   const v = virality(p);
-  lines.push(v ? `⚡ Виральность: ${v}` : '⚡ Виральность: нет данных (нужны просмотры и число подписчиков)');
+  if (p.viral_coef != null) lines.push(`⚡ Виральность (по данным Trendsee): ${Number(p.viral_coef).toFixed(1)}${p.subscribers ? ` · подписчиков у автора: ${fmt(p.subscribers)}` : ''}`);
+  else lines.push(v ? `⚡ Виральность: ${v}` : '⚡ Виральность: нет данных (нужны просмотры и число подписчиков)');
+  if (p.transcript) lines.push(`🗣 Из расшифровки (фрагмент): «${p.transcript.replace(/\s+/g, ' ').slice(0, 160)}»`);
   const vpd = viewsPerDay(p, now);
   if (vpd) lines.push(`📈 ${vpd}`);
   lines.push(p.url ? `🔗 ${p.url}` : '🔗 Ссылка на оригинал недоступна в данных провайдера');

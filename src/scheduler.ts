@@ -60,7 +60,7 @@ export class DailyScheduler {
         }
         await this.db.query('UPDATE digest_deliveries SET items = $2::jsonb WHERE id = $1', [claim.id, JSON.stringify(built.posts.map(p => p.id))]);
         await this.digest.markShown(userId, built.posts, claim.id);
-        replies = this.digest.render(profile, built.posts, '🔥 Топ-10 Reels · доброе утро!', { stale: built.stale });
+        replies = this.digest.render(profile, built.posts, '🔥 Топ-10 Reels · доброе утро!', { stale: built.stale, report: built.report, offerAi: true });
       }
       await this.deliver(chatId, replies);
       await this.db.query("UPDATE digest_deliveries SET status = 'sent', sent_at = now() WHERE id = $1", [claim.id]);

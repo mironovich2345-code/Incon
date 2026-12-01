@@ -358,6 +358,53 @@ ALTER TABLE trendsee_ops ADD COLUMN error_kind text;
 ALTER TABLE trendsee_ops ADD COLUMN diag jsonb;
 `,
   },
+  {
+    id: 8,
+    sql: `
+ALTER TABLE trend_posts ADD COLUMN viral_coef double precision;
+ALTER TABLE trend_posts ADD COLUMN reshares integer;
+ALTER TABLE trend_posts ADD COLUMN transcript text;
+ALTER TABLE trend_posts ADD COLUMN context_status text;
+ALTER TABLE trend_posts ADD COLUMN preview_url text;
+ALTER TABLE trend_cache ADD COLUMN meta jsonb;
+ALTER TABLE trend_cache ADD COLUMN attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE trend_cache ADD COLUMN empty boolean NOT NULL DEFAULT false;
+ALTER TABLE user_settings ADD COLUMN trend_days integer;
+CREATE TABLE ai_searches (
+  id bigserial PRIMARY KEY,
+  query_key text NOT NULL UNIQUE,
+  query text NOT NULL,
+  mode text NOT NULL,
+  provider_id text,
+  status text NOT NULL DEFAULT 'creating',
+  price_units integer NOT NULL DEFAULT 0,
+  result_count integer,
+  error_code text,
+  last_error text,
+  op_id bigint,
+  created_by bigint,
+  results jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  polled_at timestamptz,
+  completed_at timestamptz
+);
+CREATE TABLE ai_search_waiters (
+  search_id bigint NOT NULL REFERENCES ai_searches(id) ON DELETE CASCADE,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  notified boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (search_id, user_id)
+);
+CREATE TABLE digest_reports (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  report jsonb NOT NULL
+);
+INSERT INTO plan_limits (plan, key, value) VALUES ('trial','ai_searches_per_day',1), ('pilot','ai_searches_per_day',1), ('standard','ai_searches_per_day',2) ON CONFLICT DO NOTHING;
+`,
+  },
 ];
 
 export async function migrate(db: Db) {

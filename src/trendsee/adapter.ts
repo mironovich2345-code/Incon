@@ -12,6 +12,10 @@ export const reelSchema = z.object({
   caption: z.string().nullish(), caption_excerpt: z.string().nullish(),
   play_count: count, like_count: count, comment_count: count, taken_at: z.string().nullish(),
   blogger_username: z.string().nullish(), context_status: z.string().nullish(), evidence_reason: z.string().nullish(),
+  // Поля OpenAPI 1.0.0 (PublicEvidenceItem / PublicPostResult); все необязательны.
+  reshare_count: count, viral_coef: z.number().nullish(), subscribers_count: count, subscribers_count_pending: z.boolean().nullish(),
+  transcription_excerpt: z.string().nullish(), preview_url: z.string().nullish(), blogger_id: z.number().int().nullish(),
+  er: z.number().nullish(), duration: z.number().nullish(), language: z.string().nullish(), keyword: z.string().nullish(), rank: z.number().int().nullish(),
 });
 export const bloggerSchema = z.object({
   blogger_id: z.number().int().positive(), username: z.string(), full_name: z.string().nullish(),
@@ -21,17 +25,34 @@ export const bloggerSchema = z.object({
 export const walletSchema = z.object({
   available_balance: z.number().int().nonnegative(),
   operation_prices: z.array(z.object({ operation: z.string(), price_units: z.number().int().nonnegative(), max_results: count })),
+  // Необязательные поля PublicApiAccountResponse — для диагностики.
+  balance: z.number().int().nullish(), reserved_balance: z.number().int().nullish(), plan_code: z.string().nullish(), billing_mode: z.string().nullish(),
+  spent_this_month: z.number().int().nullish(), spent_total: z.number().int().nullish(), operations_this_month: z.number().int().nullish(),
+  next_credit_expiry: z.object({ expires_at: z.string(), credit_units: z.number().int() }).nullish(),
 });
 const addedSchema = z.object({ status: z.string(), price_units: z.number().int().nonnegative(), already_tracked: z.boolean().default(false), blogger: bloggerSchema });
-const searchSchema = z.object({ status: z.string(), price_units: z.number().int().nonnegative(), items: z.array(reelSchema) });
+const searchSchema = z.object({
+  status: z.string(), price_units: z.number().int().nonnegative(), items: z.array(reelSchema),
+  id: z.string().nullish(), query: z.string().nullish(), searched_queries: z.array(z.string()).nullish(), candidate_count: z.number().int().nullish(),
+  result_count: z.number().int().nullish(), independent_authors: z.number().int().nullish(), evidence_level: z.string().nullish(),
+});
+export const aiSearchSchema = z.object({
+  id: z.string(), status: z.string(), result_count: z.number().int().nonnegative(), price_units: z.number().int().nonnegative(), error_code: z.string().nullish(),
+  created_at: z.string(), started_at: z.string().nullish(), completed_at: z.string().nullish(), events_url: z.string().nullish(), results_url: z.string().nullish(),
+});
+const aiResultsSchema = z.object({ items: z.array(reelSchema), next_cursor: z.string().nullish() });
 
 export type Reel = z.infer<typeof reelSchema>;
 export type Blogger = z.infer<typeof bloggerSchema>;
 export type Wallet = z.infer<typeof walletSchema>;
 export type Added = z.infer<typeof addedSchema>;
 export type Search = z.infer<typeof searchSchema>;
+export type AiSearch = z.infer<typeof aiSearchSchema>;
+export type AiResults = z.infer<typeof aiResultsSchema>;
+/** Статусы операций API: успешной считается только `succeeded`; остальные — не итог. */
+export const TERMINAL_OK = 'succeeded'; export const TERMINAL_BAD = ['failed', 'canceled']; export const NON_FINAL = ['queued', 'waiting_for_capacity', 'running'];
 export type EvidenceQuery = { query: string; max_results: number; freshness_days: number; min_views: number; max_views?: number };
-export type Operation = 'spy_blogger_add' | 'evidence_research';
+export type Operation = 'spy_blogger_add' | 'evidence_research' | 'ai_search';
 export type SpyPost = Reel & { blogger_id: number };
 
 export interface TrendseeAdapter {
@@ -41,12 +62,18 @@ export interface TrendseeAdapter {
   addBlogger(url: string, idempotencyKey: string): Promise<Added>;
   bloggers(): Promise<Blogger[]>;
   posts(bloggerId: number): Promise<Reel[]>;
+  /** AI Search (платный, асинхронный): создать, прочитать статус (бесплатно), прочитать страницу результатов (бесплатно, до 30 на страницу). */
+  aiSearchCreate(query: string, languages: string[], idempotencyKey: string): Promise<AiSearch>;
+  aiSearchGet(id: string): Promise<AiSearch>;
+  aiSearchResults(id: string, cursor?: string): Promise<AiResults>;
 }
 
 /** Класс ошибки: по нему различаются авторизация, сеть, баланс, лимиты, неверный запрос и несовместимость формата ответа. */
 export type ErrorKind = 'auth' | 'network' | 'balance' | 'rate_limit' | 'bad_request' | 'not_found' | 'provider_error' | 'format' | 'redirect';
 /** Безопасная диагностика: только статус, типы и имена полей. Значений из ответа и ключа здесь нет. */
-export interface Diag { kind: ErrorKind; status: number; /** DNS, TLS, connect, timeout, reset… */ network?: string; contentType?: string; bodyKind?: 'json' | 'html' | 'text' | 'empty'; shape?: unknown; issues?: string[]; message?: string; path?: string }
+export interface Diag { kind: ErrorKind; status: number; /** DNS, TLS, connect, timeout, reset… */ network?: string; contentType?: string; bodyKind?: 'json' | 'html' | 'text' | 'empty'; shape?: unknown; issues?: string[]; message?: string; path?: string;
+  /** Код ошибки из конверта PublicApiErrorResponse (detail.error), поля validation_error (имя и тип, без значений), request_id. */
+  code?: string; fields?: { field: string; type: string; message: string }[]; requestId?: string }
 export class TrendseeError extends Error {
   /** charged: 'no' — запрос заведомо не дошёл до обработки (DNS, TLS, отказ в доступе); 'maybe' — провайдер мог списать кредиты (таймаут, 5xx, неразобранный 200). */
   constructor(readonly status: number, readonly retryAfter?: number, readonly diag: Diag = { kind: status === 402 ? 'balance' : status === 429 ? 'rate_limit' : status === 404 ? 'not_found' : status === 401 || status === 403 ? 'auth' : status >= 500 ? 'provider_error' : status >= 400 ? 'bad_request' : 'format', status }, readonly charged: 'no' | 'maybe' = status >= 500 ? 'maybe' : 'no') { super(`Trendsee: HTTP ${status} (${diag.kind})`); this.name = 'TrendseeError'; }
@@ -79,7 +106,7 @@ export function classifyNetwork(e: unknown): { network: string; charged: 'no' | 
 export function priceFromWallet(wallet: Wallet, operation: Operation, maxResults?: number): number | null {
   const options = wallet.operation_prices.filter(p => p.operation === operation);
   if (!options.length) return null;
-  if (operation === 'spy_blogger_add' || maxResults === undefined) return options[0].price_units;
+  if (operation === 'spy_blogger_add' || operation === 'ai_search' || maxResults === undefined) return options[0].price_units;
   const fit = options.filter(p => p.max_results === null || p.max_results === undefined || p.max_results >= maxResults)
     .sort((a, b) => (a.max_results ?? Infinity) - (b.max_results ?? Infinity));
   return fit.length ? fit[0].price_units : null;
@@ -111,9 +138,14 @@ export function createLiveClient(base: string, key: string, fetcher: typeof fetc
     const base: Diag = { kind: 'format', status: response.status, contentType, bodyKind, path: route };
     if (!response.ok) {
       const kind: ErrorKind = response.status === 402 ? 'balance' : response.status === 429 ? 'rate_limit' : response.status === 404 ? 'not_found' : response.status === 401 || response.status === 403 ? 'auth' : response.status >= 500 ? 'provider_error' : 'bad_request';
-      const msg = bodyKind === 'json' && json && typeof json === 'object' ? clipMsg(String((json as any).message ?? (json as any).error ?? (json as any).detail ?? '')) : '';
+      const j = (bodyKind === 'json' && json && typeof json === 'object' ? json : {}) as any;
+      const det = j.detail && typeof j.detail === 'object' ? j.detail : undefined;
+      const code = typeof det?.error === 'string' ? clipMsg(det.error) : typeof j.error === 'string' ? clipMsg(j.error) : undefined;
+      const fields = Array.isArray(det?.fields) ? det.fields.slice(0, 6).map((f: any) => ({ field: clipMsg(String(f?.field ?? '')), type: clipMsg(String(f?.type ?? '')), message: clipMsg(String(f?.message ?? '')) })) : undefined;
+      const requestId = typeof j.request_id === 'string' ? clipMsg(j.request_id) : undefined;
+      const msg = clipMsg(String(code ? '' : j.message ?? (typeof j.detail === 'string' ? j.detail : '') ?? ''));
       throw new TrendseeError(response.status, Number.isFinite(retry) && retry > 0 ? Math.min(retry, 86_400) : undefined,
-        { ...base, kind, shape: bodyKind === 'json' ? describeShape(json) : undefined, message: msg || undefined }, response.status >= 500 ? 'maybe' : 'no');
+        { ...base, kind, shape: bodyKind === 'json' ? describeShape(json) : undefined, message: msg || undefined, code, fields, requestId }, response.status >= 500 ? 'maybe' : 'no');
     }
     if (bodyKind !== 'json') throw new TrendseeError(502, undefined, { ...base, kind: 'format' }, body === undefined ? 'no' : 'maybe');
     const parsed = schema.safeParse(json);
@@ -128,6 +160,9 @@ export function createLiveClient(base: string, key: string, fetcher: typeof fetc
     wallet: () => api('/v1/account', walletSchema),
     evidence: (q, k) => api('/v1/evidence-research', searchSchema, q, k),
     addBlogger: (url, k) => api('/v1/spy/bloggers', addedSchema, { social_url: url }, k),
+    aiSearchCreate: (query, languages, k) => api('/v1/ai-searches', aiSearchSchema, { query, languages }, k),
+    aiSearchGet: id => api(`/v1/ai-searches/${encodeURIComponent(id)}`, aiSearchSchema),
+    aiSearchResults: (id, cursor) => api(`/v1/ai-searches/${encodeURIComponent(id)}/results?${new URLSearchParams({ limit: '30', ...(cursor ? { cursor } : {}) })}`, aiResultsSchema),
     async bloggers() { return (await api('/v1/spy/bloggers', z.object({ items: z.array(bloggerSchema) }))).items; },
     async posts(id) {
       const rows = new Map<number, Reel>();
@@ -156,17 +191,31 @@ const TEMPLATES = [
 ];
 const hash = (s: string) => createHash('sha256').update(s).digest().readUInt32BE(0);
 
+/** Ограничения OpenAPI для evidence-research: ошибка валидации не списывает кредиты (422 validation_error). */
+export function validateEvidenceQuery(q: EvidenceQuery): { field: string; type: string; message: string }[] {
+  const e: { field: string; type: string; message: string }[] = [];
+  if (q.query.length < 3 || q.query.length > 300) e.push({ field: 'query', type: 'string_length', message: 'длина 3–300' });
+  if (!Number.isInteger(q.max_results) || q.max_results < 3 || q.max_results > 12) e.push({ field: 'max_results', type: 'range', message: '3–12' });
+  if (!Number.isInteger(q.freshness_days) || q.freshness_days < 7 || q.freshness_days > 730) e.push({ field: 'freshness_days', type: 'range', message: '7–730' });
+  if (!Number.isInteger(q.min_views) || q.min_views < 10000 || q.min_views > 100_000_000) e.push({ field: 'min_views', type: 'greater_than_equal', message: 'не меньше 10000' });
+  if (q.max_views !== undefined && q.max_views < q.min_views) e.push({ field: 'max_views', type: 'range', message: 'не меньше min_views' });
+  return e;
+}
 export interface MockOptions {
   balance?: number;
   /** Сколько результатов вернёт поиск по запросу (по умолчанию 12). */
   poolSize?: (query: string) => number;
+  /** Статус, который вернёт поиск (по умолчанию succeeded) — для проверки неуспешных статусов. */
+  evidenceStatus?: string;
+  /** Сколько результатов вернёт AI Search и чем он завершится. */
+  ai?: { results?: number; final?: 'succeeded' | 'failed' | 'canceled'; pollsToFinish?: number };
   now?: () => number;
 }
 /** Синтетический провайдер без сети. Данные вымышленные, ссылок на ролики нет. Считает вызовы и списания для тестов. */
 export class MockTrendsee implements TrendseeAdapter {
   readonly mode = 'mock' as const;
   balance: number;
-  calls = { wallet: 0, evidence: 0, addBlogger: 0, bloggers: 0, posts: 0 };
+  calls = { wallet: 0, evidence: 0, addBlogger: 0, bloggers: 0, posts: 0, aiCreate: 0, aiGet: 0, aiResults: 0 };
   charges = 0;
   private failures: TrendseeError[] = [];
   private done = new Map<string, unknown>();
@@ -179,7 +228,7 @@ export class MockTrendsee implements TrendseeAdapter {
   async wallet(): Promise<Wallet> {
     this.calls.wallet++;
     return { available_balance: this.balance, operation_prices: [
-      { operation: 'spy_blogger_add', price_units: 50 },
+      { operation: 'spy_blogger_add', price_units: 50 }, { operation: 'ai_search', price_units: 50 },
       { operation: 'evidence_research', price_units: 5, max_results: 4 },
       { operation: 'evidence_research', price_units: 10, max_results: 8 },
       { operation: 'evidence_research', price_units: 15, max_results: 12 },
@@ -193,6 +242,8 @@ export class MockTrendsee implements TrendseeAdapter {
   }
   async evidence(q: EvidenceQuery, key: string): Promise<Search> {
     this.calls.evidence++;
+    const invalid = validateEvidenceQuery(q);
+    if (invalid.length) throw new TrendseeError(422, undefined, { kind: 'bad_request', status: 422, code: 'validation_error', fields: invalid, path: '/v1/evidence-research' }, 'no');
     const prev = this.done.get(key) as Search | undefined;
     if (prev) return prev; // идемпотентность: повтор с тем же ключом не тарифицируется
     const units = q.max_results <= 4 ? 5 : q.max_results <= 8 ? 10 : 15;
@@ -208,10 +259,12 @@ export class MockTrendsee implements TrendseeAdapter {
         caption, caption_excerpt: caption, play_count: views, social_url: null,
         like_count: i % 5 === 4 ? null : Math.round(views / 40), comment_count: i % 7 === 6 ? null : 8 + i * 3,
         taken_at: new Date(this.now - (2 + i * 2) * 86_400_000).toISOString(), blogger_username: `example_${i + 1}`,
-        context_status: 'provisional', evidence_reason: 'Синтетический пример',
+        context_status: i % 3 === 0 ? 'verified' : 'provisional', evidence_reason: 'Синтетический пример', reshare_count: 5 + i, viral_coef: +(6 - i * 0.4).toFixed(2), subscribers_count: 20_000 + i * 1500,
+        transcription_excerpt: i % 2 === 0 ? `Фрагмент расшифровки: ${topic}, пример ${i + 1}` : null,
       };
     }).filter(r => (r.play_count ?? 0) >= q.min_views && (q.max_views === undefined || (r.play_count ?? 0) <= q.max_views));
-    const res: Search = { status: 'succeeded', price_units: units, items };
+    const status = this.opts.evidenceStatus ?? 'succeeded';
+    const res: Search = { status, price_units: units, items, id: `ev-${hash(key)}`, query: q.query, searched_queries: [q.query], candidate_count: items.length + 3, result_count: items.length, independent_authors: items.length, evidence_level: items.length >= 5 ? 'medium' : 'low' };
     this.done.set(key, res);
     return res;
   }
@@ -230,6 +283,41 @@ export class MockTrendsee implements TrendseeAdapter {
     const res: Added = { status: 'succeeded', price_units: 50, already_tracked: false, blogger };
     this.done.set(key, res);
     return res;
+  }
+  private ai = new Map<string, { id: string; polls: number; query: string; price: number }>();
+  private aiByKey = new Map<string, string>();
+  async aiSearchCreate(query: string, languages: string[], key: string): Promise<AiSearch> {
+    this.calls.aiCreate++;
+    if (!query || query.length > 500 || !languages.length) throw new TrendseeError(422, undefined, { kind: 'bad_request', status: 422, code: 'validation_error', fields: [{ field: 'query', type: 'string_length', message: '1–500' }] }, 'no');
+    const existing = this.aiByKey.get(key);
+    if (existing) { const j = this.ai.get(existing)!; return this.aiView(j, 0); }   // идемпотентный повтор не тарифицируется
+    this.charge(50);
+    const id = `00000000-0000-4000-8000-${String(this.ai.size + 1).padStart(12, '0')}`;
+    this.ai.set(id, { id, polls: 0, query, price: 50 }); this.aiByKey.set(key, id);
+    return this.aiView(this.ai.get(id)!, 50);
+  }
+  private aiView(j: { id: string; polls: number; price: number }, price: number): AiSearch {
+    const o = this.opts.ai ?? {}; const need = o.pollsToFinish ?? 2;
+    const final = o.final ?? 'succeeded';
+    const status = j.polls === 0 ? 'queued' : j.polls < need ? 'running' : final;
+    return { id: j.id, status, result_count: status === 'succeeded' ? (o.results ?? 20) : 0, price_units: price || j.price, error_code: status === 'failed' ? 'search_failed' : null,
+      created_at: new Date(this.now).toISOString(), started_at: j.polls ? new Date(this.now).toISOString() : null, completed_at: j.polls >= need ? new Date(this.now).toISOString() : null, events_url: `/public/v1/ai-searches/${j.id}/events`, results_url: `/public/v1/ai-searches/${j.id}/results` };
+  }
+  async aiSearchGet(id: string): Promise<AiSearch> {
+    this.calls.aiGet++;
+    const j = this.ai.get(id); if (!j) throw new TrendseeError(404, undefined, { kind: 'not_found', status: 404, code: 'search_not_found' }, 'no');
+    j.polls++; return this.aiView(j, 0);
+  }
+  async aiSearchResults(id: string, cursor?: string): Promise<AiResults> {
+    this.calls.aiResults++;
+    const j = this.ai.get(id); if (!j) throw new TrendseeError(404, undefined, { kind: 'not_found', status: 404, code: 'search_not_found' }, 'no');
+    const total = this.opts.ai?.results ?? 20; const from = cursor ? Number(cursor) : 0; const page = Math.min(30, total - from);
+    const items: Reel[] = Array.from({ length: Math.max(0, page) }, (_, k) => {
+      const i = from + k; const views = 80_000 - i * 2500;
+      return { post_id: 5_000_000 + hash(j.query) % 1000 * 100 + i, social_url: null, caption: `Результат AI-поиска ${i + 1}: ${j.query}`, play_count: views, like_count: Math.round(views / 40), comment_count: 10 + i, reshare_count: 3 + i,
+        taken_at: new Date(this.now - (3 + i) * 86_400_000).toISOString(), blogger_username: `ai_author_${i + 1}`, viral_coef: +(4 - i * 0.1).toFixed(2), subscribers_count: 30_000 + i * 1000, rank: i + 1, keyword: j.query, language: 'RU' };
+    });
+    return { items, next_cursor: from + page < total ? String(from + page) : null };
   }
   async bloggers() { this.calls.bloggers++; return [...this.tracked.values()]; }
   async posts(id: number): Promise<Reel[]> {

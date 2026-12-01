@@ -61,7 +61,9 @@ async function main() {
   else { await bot.api.deleteWebhook(); void bot.start({ drop_pending_updates: false }); }
 
   if (config.SCHEDULER_ENABLED === 'true') scheduler.start();
-  const stop = async () => { scheduler.stop(); await bot.stop().catch(() => undefined); server.close(); await db.close().catch(() => undefined); process.exit(0); };
+  const ai = services.aiWorker(async (chatId, replies) => { await sendReplies(bot, chatId, replies); });
+  if (services.trends.aiEnabled()) ai.start();
+  const stop = async () => { scheduler.stop(); ai.stop(); await bot.stop().catch(() => undefined); server.close(); await db.close().catch(() => undefined); process.exit(0); };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
   process.on('unhandledRejection', reason => { void logError(db, 'unhandledRejection', reason); });

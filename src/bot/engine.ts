@@ -8,7 +8,8 @@ import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
 import { DENIED, PAUSED, adminCommand, isAllowed, type PilotConfig } from '../pilot.js';
-import { formatStatus } from '../trendsee/status.js';
+import { formatStatus, formatReports } from '../trendsee/status.js';
+import { aiQueryFor } from '../trendsee/relevance.js';
 import { getLore, loreSummary, refreshPreliminary, saveLore, loreStats } from '../lore/lore.js';
 import { LORE_TEXT_KEYS } from '../lore/types.js';
 import { FIELD_HINT, LORE_TITLES, PROJECT_HINT, confirmHypotheses, isTextKey, parseMagnet, parseProject, setTextField } from '../lore/edit.js';
@@ -61,6 +62,7 @@ export class BotEngine {
       // Закрытая диагностика Trendsee: только администраторам; единственный внешний вызов — бесплатный GET /v1/account.
       if (pilot?.adminIds.has(e.tgUserId) && /^\/trendsee_status(@\w+)?(\s|$)/i.test(e.text ?? '')) {
         if (/\sreset\b/i.test(e.text!)) { await this.deps.digest.trends.clearBlock(); }
+        if (/\sreport\b/i.test(e.text!)) return [{ text: await formatReports(db) }];
         return [{ text: formatStatus(await this.deps.digest.trends.status()) }];
       }
       if (pilot?.enabled) {
@@ -106,6 +108,7 @@ export class BotEngine {
       if (step === 'resume') return this.render(user, dialog.step, dialog.data);
       if (step === 'reel') return this.onReel(user, action);
       if (step === 'scr') return this.onScript(user, action);
+      if (step === 'ai') return this.onAi(user, action);
       if (step !== dialog.step) {
         return [{ text: 'Эта кнопка уже неактуальна.' }, ...await this.render(user, dialog.step, dialog.data)];
       }
@@ -193,6 +196,8 @@ export class BotEngine {
         return [{ text: 'Пришлите ссылку на публичный Instagram-аккаунт конкурента (instagram.com/имя или @имя).', buttons: [[b('comp_add', 'cancel', 'Отмена')]] }];
       case 'comp_view': return this.compView(user, profile, data);
       case 'settings': return this.settingsScreen(user);
+      case 'trend_days':
+        return [{ text: 'За какой период искать трендовые ролики? Чем длиннее период, тем больше находится публикаций, но они старше. Первый запрос по новому периоду — отдельное платное обращение к источнику (общее для всех участников).', buttons: [[30, 90, 180].map(n => b('trend_days', `d:${n}`, `${n} дней`)), [b('trend_days', 'back', '⬅️ Назад')]] }];
       case 'settings_time':
         return [{ text: 'Во сколько присылать ежедневную подборку (по Москве)? Выберите время или напишите его в формате ЧЧ:ММ.',
           buttons: [['07:00', '08:00', '09:00'].map(t => b('settings_time', `t:${t}`, t)), ['10:00', '11:00', '12:00'].map(t => b('settings_time', `t:${t}`, t)), [b('settings_time', 'cancel', 'Отмена')]] }];
@@ -339,9 +344,15 @@ export class BotEngine {
           return this.go(user, 'settings', {});
         }
         if (action === 'time') return this.go(user, 'settings_time', {});
+        if (action === 'days') return this.go(user, 'trend_days', {});
         if (action === 'redo') { await patchProfile(db, user.id, { status: 'draft' }); return this.go(user, 'niche', {}); }
         if (action === 'delete') return this.go(user, 'delete_confirm', {});
         return this.render(user, step, data);
+      }
+      case 'trend_days': {
+        const m = /^d:(30|90|180)$/.exec(action);
+        if (m) await db.query('UPDATE user_settings SET trend_days = $2 WHERE user_id = $1', [user.id, Number(m[1])]);
+        return this.go(user, 'settings', {});
       }
       case 'settings_time': {
         const m = /^t:(\d{2}:\d{2})$/.exec(action);
@@ -529,6 +540,7 @@ export class BotEngine {
     const on = s?.daily_enabled ?? true;
     return [{ text: `⚙️ Настройки\nЕжедневная подборка: ${on ? `включена, ${s?.daily_time ?? '09:00'} по Москве` : 'выключена'}`, buttons: [
       [b('settings', 'toggle', on ? '🔕 Выключить рассылку' : '🔔 Включить рассылку')], [b('settings', 'time', '🕘 Изменить время')],
+      [b('settings', 'days', `📅 Период трендов: ${await this.deps.digest.daysFor(user.id)} дн.`)],
       [b('settings', 'redo', '🔁 Пройти онбординг заново')], [b('settings', 'delete', '🗑 Удалить мои данные')], [b('settings', 'home', '⬅️ В меню')],
     ] }];
   }
@@ -573,6 +585,28 @@ export class BotEngine {
   private reviewButtons(id: number): Button[][] {
     return [[1, 2, 3, 4, 5].map(n => ({ text: `${n}⭐`, data: `scr|rr:${id}:${n}` })), [{ text: '💬 Комментарий', data: `scr|rc:${id}` }, { text: '✏️ Моя версия', data: `scr|re:${id}` }],
       [{ text: '👍👎 Удачные/неудачные части', data: `scr|pt:${id}` }, { text: '↔️ Сравнить версии', data: `scr|cmp:${id}` }], [{ text: '⬅️ К сценарию', data: `scr|open:${id}` }]];
+  }
+
+  /** Расширенный AI-поиск: платная операция только после показа цены, баланса, остатка бюджета и явного подтверждения. */
+  private async onAi(user: User, action: string): Promise<Reply[]> {
+    const { digest } = this.deps; const trends = digest.trends;
+    const profile = await getProfile(this.deps.db, user.id);
+    const query = aiQueryFor(profile);
+    if (action === 'no') return [{ text: 'Хорошо, AI-поиск не запускаю. Ничего не списано.' }];
+    if (action === 'ask') {
+      const p = await trends.aiPreview(user, query);
+      if (!p.ok) return [{ text: `🔎 Расширенный AI-поиск сейчас недоступен: ${p.message}${p.remaining ? `\nОстаток бюджета: сегодня ${p.remaining.day} из ${trends.cfg.dailyCreditsCap}, месяц ${p.remaining.month} из ${trends.cfg.monthlyCreditsCap} кредитов.` : ''}` }];
+      const cost = p.reuse === 'none' ? `Стоимость: ${p.quote} кредитов ≈ ${p.rub.toFixed(2)} ₽ (1 кредит = ${trends.cfg.creditRub.toFixed(2)} ₽).` : p.reuse === 'ready' ? 'Готовый результат такого же поиска за сегодня уже есть — бесплатно.' : 'Такой поиск уже выполняется — результат придёт и вам, бесплатно.';
+      return [{ text: `🔎 Расширенный AI-поиск\nЗапрос: «${p.query}»\n${cost}\nБаланс у поставщика: ${p.balance} кредитов. Остаток бюджета: сегодня ${p.remaining.day} из ${trends.cfg.dailyCreditsCap}, месяц ${p.remaining.month} из ${trends.cfg.monthlyCreditsCap}.\nСегодня AI-поисков: ${p.usedToday} из ${p.userLimit}.\nПоиск асинхронный: обычно занимает несколько минут, результат придёт сообщением. Подходящие ролики показываются только после фильтра по теме вашей компании.`,
+        buttons: [[b('ai', 'go', p.reuse === 'none' ? '✅ Подтвердить и запустить' : '✅ Получить результат')], [b('ai', 'no', 'Отмена')]] }];
+    }
+    if (action === 'go') {
+      const r = await trends.startAiSearch(user, query);
+      if (r.kind === 'unavailable') return [{ text: `AI-поиск не запущен: ${r.message}` }];
+      if (r.kind === 'ready') { await trends.markAiNotified(r.searchId, user.id); return digest.renderAi(user.id, profile, r.postIds ?? []); }
+      return [{ text: r.kind === 'attached' ? '🔎 Такой AI-поиск уже идёт. Пришлю результат сообщением, когда он завершится.' : '🔎 AI-поиск запущен. Результат придёт сообщением (обычно через несколько минут).' }];
+    }
+    return [{ text: 'Кнопка недействительна.' }];
   }
 
   private scriptResult(res: GenResult): Reply[] {

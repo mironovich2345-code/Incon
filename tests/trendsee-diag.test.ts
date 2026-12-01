@@ -65,6 +65,9 @@ class Scripted implements TrendseeAdapter {
   async wallet() { this.calls.wallet++; return this.wallet_(); }
   async evidence(_q: EvidenceQuery, _k: string) { this.calls.evidence++; return this.evidence_(); }
   async addBlogger(): Promise<Added> { this.calls.addBlogger++; throw new Error('не используется'); }
+  async aiSearchCreate(): Promise<any> { throw new Error('n/a'); }
+  async aiSearchGet(): Promise<any> { throw new Error('n/a'); }
+  async aiSearchResults(): Promise<any> { throw new Error('n/a'); }
   async bloggers(): Promise<Blogger[]> { return []; }
   async posts(): Promise<Reel[]> { return []; }
 }

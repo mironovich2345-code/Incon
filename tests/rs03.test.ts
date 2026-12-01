@@ -559,7 +559,7 @@ test('кнопка «Создать сценарий на основе роли�
   const r = await env.send(tg, { cb: 'confirm|ok' });
   const card = r.find(x => x.buttons?.flat().some(b => b.data.startsWith('reel|mk:')))!;
   const out = await env.send(tg, { cb: card.buttons![0][0].data });
-  assert.match(out[0].text, /Основано на:/); assert.match(out[0].text, /описание публикации|метаданные/);
+  assert.match(out[0].text, /Основано на:/); assert.match(out[0].text, /описание публикации|метаданные|транскрипция/);
   assert.match(out[0].text, /Тестовый режим/);
 });
 

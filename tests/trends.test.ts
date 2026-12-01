@@ -34,7 +34,7 @@ test('онбординг → первая подборка: десять кар�
   const c = cards(r);
   assert.equal(c.length, 10);
   const first = c[0].text;
-  for (const part of [/@example_\d/, /Тема:/, /📅/, /👁/, /Виральность:/, /Почему подходит вам:/, /Гипотеза \(не проверена\)/, /Ссылка на оригинал недоступна/]) assert.match(first, part);
+  for (const part of [/@example_\d/, /Тема:/, /📅/, /👁/, /Виральность/, /Почему подходит вам:/, /Гипотеза \(не проверена\)/, /Ссылка на оригинал недоступна/]) assert.match(first, part);
   assert.match(c[0].buttons![0][0].text, /Создать сценарий на основе ролика/);
   assert.match(env.all(r), /Тестовый режим: данные синтетические/);
   assert.match(env.all(r), /Реальную причину популярности мы не знаем/);
@@ -49,7 +49,7 @@ test('показатели не выдумываются: отсутствующ
   const texts = cards(r).map(x => x.text);
   assert.ok(texts.some(t => !t.includes('❤')), 'есть карточка без лайков');
   assert.ok(texts.some(t => !t.includes('💬')), 'есть карточка без комментариев');
-  assert.ok(texts.every(t => /Виральность: нет данных/.test(t)));
+  assert.ok(texts.every(t => /Виральность \(по данным Trendsee\): \d/.test(t)), 'показатель поставщика (viral_coef) показан как есть');
   const bare = cardText({ ...(await (await import('../src/store.js')).getProfile(env.db, 1)) } as any, { id: 1, url: null, account: null, caption: null, taken_at: null, views: null, likes: null, comments: null, subscribers: null, evidence_reason: null }, 1, 1, D0);
   assert.match(bare, /Показатели недоступны/);
   assert.doesNotMatch(bare, /👁|❤|💬/);
@@ -333,7 +333,7 @@ test('ошибки провайдера 402/429/503 блокируют повт�
 
 test('нет повторных платных операций: тот же Idempotency-Key, перезапуск, дубликаты', async () => {
   const adapter = new MockTrendsee();
-  const q = { query: 'кровля', max_results: 12, freshness_days: 30, min_views: 5000 };
+  const q = { query: 'кровля', max_results: 12, freshness_days: 30, min_views: 10000 };
   await adapter.evidence(q, 'key-1'); await adapter.evidence(q, 'key-1');
   assert.equal(adapter.charges, 15);
   const a = await adapter.addBlogger('https://www.instagram.com/x/', 'k'); const b = await adapter.addBlogger('https://www.instagram.com/x/', 'k');
@@ -361,7 +361,7 @@ test('live-режим без разрешений поставщика и пла
     assert.equal(cards(r).length, 0);
     assert.match(env.all(r), /Профиль сохранён/);
     assert.doesNotMatch(env.all(r), /Подбираю первую подборку/, 'без разрешённого источника подборка не запускается и не шумит');
-    assert.deepEqual(adapter.calls, { wallet: 0, evidence: 0, addBlogger: 0, bloggers: 0, posts: 0 });
+    assert.deepEqual(adapter.calls, { wallet: 0, evidence: 0, addBlogger: 0, bloggers: 0, posts: 0, aiCreate: 0, aiGet: 0, aiResults: 0 });
   }
 });
 

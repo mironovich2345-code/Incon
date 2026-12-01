@@ -21,8 +21,15 @@ const schema = z.object({
   TRENDSEE_DAILY_CREDITS_CAP: z.coerce.number().int().nonnegative().default(400),
   TRENDSEE_MONTHLY_CREDITS_CAP: z.coerce.number().int().nonnegative().default(10_000),
   TRENDSEE_CACHE_TTL_HOURS: z.coerce.number().positive().default(24),
-  TRENDSEE_MIN_VIEWS: z.coerce.number().int().nonnegative().default(5000),
-  TRENDSEE_CREDIT_RUB: z.coerce.number().nonnegative().optional(),
+  // По OpenAPI min_views не может быть меньше 10 000 (иначе 422 validation_error).
+  TRENDSEE_MIN_VIEWS: z.coerce.number().int().min(10_000).max(100_000_000).default(10_000),
+  TRENDSEE_FRESHNESS_DAYS: z.enum(['30', '90', '180']).default('90'),
+  TRENDSEE_EMPTY_TTL_HOURS: z.coerce.number().positive().max(48).default(6),
+  TRENDSEE_MAX_REFRESH_PER_DAY: z.coerce.number().int().min(1).max(5).default(2),
+  // Расширенный AI-поиск (платный, 50 кредитов): включается отдельно и только вместе с TRENDSEE_ALLOW_PAID.
+  TRENDSEE_ALLOW_AI_SEARCH: z.enum(['true', 'false']).default('false'),
+  // По документации Trendsee: 1 кредит = 0,10 ₽.
+  TRENDSEE_CREDIT_RUB: z.coerce.number().nonnegative().default(0.1),
   // Закрытый пилот: доступ только по списку Telegram ID; админы управляют списком командой /pilot.
   PILOT_MODE: z.enum(['true', 'false']).default('false'),
   PILOT_ADMIN_IDS: z.string().default(''),
