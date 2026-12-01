@@ -12,7 +12,8 @@ import { TrendseeService, defaultTrendseeConfig, type TrendseeConfig } from './t
 
 export function trendseeConfig(c: Config): TrendseeConfig {
   return { ...defaultTrendseeConfig, mode: c.TRENDSEE_MODE, allowPaid: c.TRENDSEE_ALLOW_PAID === 'true', allowCache: c.TRENDSEE_ALLOW_CACHE === 'true',
-    dailyCreditsCap: c.TRENDSEE_DAILY_CREDITS_CAP, monthlyCreditsCap: c.TRENDSEE_MONTHLY_CREDITS_CAP, cacheTtlHours: c.TRENDSEE_CACHE_TTL_HOURS, minViews: c.TRENDSEE_MIN_VIEWS };
+    dailyCreditsCap: c.TRENDSEE_DAILY_CREDITS_CAP, monthlyCreditsCap: c.TRENDSEE_MONTHLY_CREDITS_CAP, cacheTtlHours: c.TRENDSEE_CACHE_TTL_HOURS, minViews: c.TRENDSEE_MIN_VIEWS,
+    baseHost: c.TRENDSEE_API_BASE ? new URL(c.TRENDSEE_API_BASE).host : undefined, keyPresent: Boolean(c.TRENDSEE_API_KEY) };
 }
 
 /** Синтетические данные (mock Trendsee, тестовый генератор сценариев) в рабочей среде обычным пользователям недоступны. */

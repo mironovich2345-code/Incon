@@ -8,6 +8,7 @@ import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
 import { DENIED, PAUSED, adminCommand, isAllowed, type PilotConfig } from '../pilot.js';
+import { formatStatus } from '../trendsee/status.js';
 import { getLore, loreSummary, refreshPreliminary, saveLore, loreStats } from '../lore/lore.js';
 import { LORE_TEXT_KEYS } from '../lore/types.js';
 import { FIELD_HINT, LORE_TITLES, PROJECT_HINT, confirmHypotheses, isTextKey, parseMagnet, parseProject, setTextField } from '../lore/edit.js';
@@ -57,6 +58,11 @@ export class BotEngine {
     let userId: number | null = null;
     try {
       const pilot = this.deps.pilot;
+      // Закрытая диагностика Trendsee: только администраторам; единственный внешний вызов — бесплатный GET /v1/account.
+      if (pilot?.adminIds.has(e.tgUserId) && /^\/trendsee_status(@\w+)?(\s|$)/i.test(e.text ?? '')) {
+        if (/\sreset\b/i.test(e.text!)) { await this.deps.digest.trends.clearBlock(); }
+        return [{ text: formatStatus(await this.deps.digest.trends.status()) }];
+      }
       if (pilot?.enabled) {
         // Закрытый контур: посторонние не создают записей, не вызывают платные API и не видят данных.
         const admin = pilot.adminIds.has(e.tgUserId);

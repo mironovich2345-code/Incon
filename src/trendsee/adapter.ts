@@ -43,8 +43,36 @@ export interface TrendseeAdapter {
   posts(bloggerId: number): Promise<Reel[]>;
 }
 
+/** Класс ошибки: по нему различаются авторизация, сеть, баланс, лимиты, неверный запрос и несовместимость формата ответа. */
+export type ErrorKind = 'auth' | 'network' | 'balance' | 'rate_limit' | 'bad_request' | 'not_found' | 'provider_error' | 'format' | 'redirect';
+/** Безопасная диагностика: только статус, типы и имена полей. Значений из ответа и ключа здесь нет. */
+export interface Diag { kind: ErrorKind; status: number; /** DNS, TLS, connect, timeout, reset… */ network?: string; contentType?: string; bodyKind?: 'json' | 'html' | 'text' | 'empty'; shape?: unknown; issues?: string[]; message?: string; path?: string }
 export class TrendseeError extends Error {
-  constructor(readonly status: number, readonly retryAfter?: number) { super(`Trendsee: HTTP ${status}`); this.name = 'TrendseeError'; }
+  /** charged: 'no' — запрос заведомо не дошёл до обработки (DNS, TLS, отказ в доступе); 'maybe' — провайдер мог списать кредиты (таймаут, 5xx, неразобранный 200). */
+  constructor(readonly status: number, readonly retryAfter?: number, readonly diag: Diag = { kind: status === 402 ? 'balance' : status === 429 ? 'rate_limit' : status === 404 ? 'not_found' : status === 401 || status === 403 ? 'auth' : status >= 500 ? 'provider_error' : status >= 400 ? 'bad_request' : 'format', status }, readonly charged: 'no' | 'maybe' = status >= 500 ? 'maybe' : 'no') { super(`Trendsee: HTTP ${status} (${diag.kind})`); this.name = 'TrendseeError'; }
+}
+
+/** Форма JSON без значений: ключи и типы, глубина до 3, массивы — по первому элементу. */
+export function describeShape(v: unknown, depth = 0): unknown {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return depth >= 3 ? 'array' : [v.length ? describeShape(v[0], depth + 1) : 'empty'];
+  if (typeof v === 'object') return depth >= 3 ? 'object' : Object.fromEntries(Object.entries(v as Record<string, unknown>).slice(0, 30).map(([k, x]) => [k, describeShape(x, depth + 1)]));
+  return typeof v;
+}
+const SECRETISH = /(Bearer\s+[A-Za-z0-9._~+/=-]{6,}|\b[A-Za-z0-9_-]{24,}\b)/g;
+const clipMsg = (s: string) => s.replace(SECRETISH, '[скрыто]').replace(/\s+/g, ' ').slice(0, 200);
+/** Сетевую ошибку fetch (undici) приводим к коду. DNS, TLS и отказ соединения — до отправки запроса, списания быть не может. */
+export function classifyNetwork(e: unknown): { network: string; charged: 'no' | 'maybe'; kind: ErrorKind } {
+  const err = e as { name?: string; message?: string; cause?: { code?: string; message?: string } };
+  const code = String(err?.cause?.code ?? '');
+  const msg = `${err?.message ?? ''} ${err?.cause?.message ?? ''}`;
+  if (/redirect/i.test(msg)) return { network: 'redirect', charged: 'no', kind: 'redirect' };
+  if (/^(ENOTFOUND|EAI_AGAIN)$/.test(code)) return { network: 'dns', charged: 'no', kind: 'network' };
+  if (/^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)$/.test(code)) return { network: 'connect', charged: 'no', kind: 'network' };
+  if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(code + msg)) return { network: 'tls', charged: 'no', kind: 'network' };
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') return { network: 'timeout', charged: 'maybe', kind: 'network' };
+  if (/^(ECONNRESET|EPIPE|UND_ERR_SOCKET)$/.test(code)) return { network: 'reset', charged: 'maybe', kind: 'network' };
+  return { network: code || 'unknown', charged: 'maybe', kind: 'network' };
 }
 
 /** Цена поиска по тарифной сетке Growth Club; фактическая цена всегда берётся из кошелька (/v1/account). */
@@ -64,16 +92,36 @@ export function createLiveClient(base: string, key: string, fetcher: typeof fetc
   const endpoint = root.href.replace(/\/$/, '');
   async function api<T>(path: string, schema: z.ZodType<T>, body?: unknown, idempotencyKey?: string): Promise<T> {
     let response: Response;
+    const route = path.split('?')[0];
     try {
       response = await fetcher(endpoint + path, {
         method: body === undefined ? 'GET' : 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeoutMs),
         headers: { Authorization: `Bearer ${key}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey! }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-    } catch { throw new TrendseeError(503); }
+    } catch (e) {
+      const c = classifyNetwork(e);
+      throw new TrendseeError(503, undefined, { kind: c.kind, status: 0, network: c.network, path: route }, c.charged);
+    }
+    const contentType = (response.headers.get('content-type') ?? '').split(';')[0].toLowerCase();
     const retry = Number(response.headers.get('Retry-After'));
-    if (!response.ok) throw new TrendseeError(response.status, Number.isFinite(retry) && retry > 0 ? Math.min(retry, 86_400) : undefined);
-    try { return schema.parse(await response.json()); } catch { throw new TrendseeError(502); }
+    let raw = ''; try { raw = (await response.text()).slice(0, 200_000); } catch { /* тело недоступно */ }
+    let json: unknown; let bodyKind: Diag['bodyKind'] = raw ? 'text' : 'empty';
+    if (raw) { try { json = JSON.parse(raw); bodyKind = 'json'; } catch { bodyKind = /^\s*<(!doctype|html)/i.test(raw) ? 'html' : 'text'; } }
+    const base: Diag = { kind: 'format', status: response.status, contentType, bodyKind, path: route };
+    if (!response.ok) {
+      const kind: ErrorKind = response.status === 402 ? 'balance' : response.status === 429 ? 'rate_limit' : response.status === 404 ? 'not_found' : response.status === 401 || response.status === 403 ? 'auth' : response.status >= 500 ? 'provider_error' : 'bad_request';
+      const msg = bodyKind === 'json' && json && typeof json === 'object' ? clipMsg(String((json as any).message ?? (json as any).error ?? (json as any).detail ?? '')) : '';
+      throw new TrendseeError(response.status, Number.isFinite(retry) && retry > 0 ? Math.min(retry, 86_400) : undefined,
+        { ...base, kind, shape: bodyKind === 'json' ? describeShape(json) : undefined, message: msg || undefined }, response.status >= 500 ? 'maybe' : 'no');
+    }
+    if (bodyKind !== 'json') throw new TrendseeError(502, undefined, { ...base, kind: 'format' }, body === undefined ? 'no' : 'maybe');
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      // Ответ получен (HTTP 2xx), но не совпал со схемой адаптера. Для платного POST провайдер, вероятно, уже списал кредиты.
+      throw new TrendseeError(502, undefined, { ...base, kind: 'format', shape: describeShape(json), issues: parsed.error.issues.slice(0, 8).map(i => `${i.path.join('.') || '(корень)'}: ${i.code}${'expected' in i ? ` ожидалось ${(i as any).expected}` : ''}${'received' in i ? `, получено ${(i as any).received}` : ''}`) }, body === undefined ? 'no' : 'maybe');
+    }
+    return parsed.data;
   }
   return {
     mode: 'live',

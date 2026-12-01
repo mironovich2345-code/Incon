@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../db.js';
 import { logError } from '../log.js';
-import { TrendseeError, priceFromWallet, type Reel, type TrendseeAdapter, type Wallet } from './adapter.js';
+import { TrendseeError, priceFromWallet, walletSchema, type Diag, type Reel, type TrendseeAdapter, type Wallet } from './adapter.js';
 import { normalizeQuery } from './relevance.js';
 
 export interface TrendseeConfig {
@@ -17,6 +17,8 @@ export interface TrendseeConfig {
   minViews: number;
   freshnessDays: number;
   maxResults: number;
+  /** Только для диагностики: хост адреса провайдера и признак наличия ключа (значения ключа здесь нет). */
+  baseHost?: string; keyPresent?: boolean;
 }
 export const defaultTrendseeConfig: TrendseeConfig = {
   mode: 'mock', allowPaid: false, allowCache: false, dailyCreditsCap: 400, monthlyCreditsCap: 10000,
@@ -27,7 +29,7 @@ export interface PostRow {
   id: number; url: string | null; account: string | null; caption: string | null; taken_at: string | null;
   views: number | null; likes: number | null; comments: number | null; subscribers: number | null; evidence_reason: string | null;
 }
-export type Unavailable = 'disabled' | 'live_not_approved' | 'budget' | 'balance' | 'rate_limit' | 'provider_error' | 'busy' | 'price_unknown' | 'not_found';
+export type Unavailable = 'disabled' | 'live_not_approved' | 'budget' | 'balance' | 'rate_limit' | 'provider_error' | 'busy' | 'price_unknown' | 'not_found' | 'auth' | 'network' | 'bad_request' | 'format';
 export type SearchOutcome =
   | { kind: 'ok'; posts: PostRow[]; fromCache: boolean; stale: boolean; credits: number; key: string }
   | { kind: 'unavailable'; reason: Unavailable; retryAfterSec?: number };
@@ -92,25 +94,54 @@ export class TrendseeService {
       return row.id;
     });
   }
-  private async settle(id: number, status: 'done' | 'failed' | 'unconfirmed', credits: number, http?: number) {
-    await this.db.query('UPDATE trendsee_ops SET status = $2, credits = $3, http_status = $4 WHERE id = $1', [id, status, credits, http ?? null]);
+  private async settle(id: number, status: 'done' | 'failed' | 'unconfirmed', credits: number, http?: number, error?: unknown) {
+    const d = error instanceof TrendseeError ? error.diag : undefined;
+    await this.db.query('UPDATE trendsee_ops SET status = $2, credits = $3, http_status = $4, error_kind = $5, diag = $6::jsonb WHERE id = $1', [id, status, credits, http ?? null, d?.kind ?? (error ? 'unknown' : null), d ? JSON.stringify(d) : null]);
+    // Один и тот же Idempotency-Key — максимум одно списание: повторы с этим ключом не умножают неподтверждённый расход в бюджете.
+    if (status === 'unconfirmed') await this.db.query("UPDATE trendsee_ops SET status = 'superseded', credits = 0 WHERE id <> $1 AND status = 'unconfirmed' AND idem_key = (SELECT idem_key FROM trendsee_ops WHERE id = $1)", [id]);
   }
   /** Резервы упавшего процесса и неопределённые ответы остаются в бюджете (по цене из кошелька) до сверки; нулём не считаются. */
   async reconcileStale() {
     await this.db.query("UPDATE trendsee_ops SET status = 'unconfirmed', credits = credits_quoted WHERE kind = 'api' AND status = 'reserved' AND created_at < now() - interval '5 minutes'");
   }
-  private uncertain(error: unknown) { return !(error instanceof TrendseeError) || error.status >= 500; }
+  /** Списание возможно (таймаут, 5xx, неразобранный ответ на платный запрос) — расход нельзя считать нулевым. */
+  private uncertain(error: unknown) { return error instanceof TrendseeError ? error.charged === 'maybe' : true; }
   private async idemFor(cacheKey: string, fallback: string): Promise<string> {
     const [row] = await this.db.query<{ idem_key: string }>("SELECT idem_key FROM trendsee_ops WHERE cache_key = $1 AND status = 'unconfirmed' AND created_at > now() - interval '48 hours' ORDER BY id DESC LIMIT 1", [cacheKey]);
     return row?.idem_key ?? fallback; // повтор с тем же ключом: провайдер не спишет второй раз
   }
   private async supersede(idem: string) { await this.db.query("UPDATE trendsee_ops SET status = 'superseded', credits = 0 WHERE idem_key = $1 AND status = 'unconfirmed'", [idem]); }
-  private handleError(error: unknown): { reason: Unavailable; retryAfterSec?: number; block: number } {
-    const status = error instanceof TrendseeError ? error.status : 503;
-    if (status === 402) return { reason: 'balance', retryAfterSec: 6 * 3600, block: 6 * 3600 };
-    if (status === 429) { const s = (error as TrendseeError).retryAfter ?? 30; return { reason: 'rate_limit', retryAfterSec: s, block: s }; }
-    if (status === 404) return { reason: 'not_found', block: 0 };
-    return { reason: 'provider_error', retryAfterSec: 300, block: status >= 500 ? 300 : 60 };
+  /** Классификация ошибки провайдера: причина для пользователя, время ожидания и срок блокировки повторных платных попыток. */
+  handleError(error: unknown): { reason: Unavailable; retryAfterSec?: number; block: number; diag?: Diag } {
+    if (!(error instanceof TrendseeError)) return { reason: 'provider_error', retryAfterSec: 300, block: 300 };
+    const d = error.diag;
+    switch (d.kind) {
+      case 'balance': return { reason: 'balance', retryAfterSec: 6 * 3600, block: 6 * 3600, diag: d };
+      case 'rate_limit': { const s = error.retryAfter ?? 30; return { reason: 'rate_limit', retryAfterSec: s, block: s, diag: d }; }
+      case 'not_found': return { reason: 'not_found', block: 0, diag: d };
+      case 'auth': return { reason: 'auth', retryAfterSec: 900, block: 900, diag: d };            // ключ/права: повторы бесполезны до исправления
+      case 'bad_request': return { reason: 'bad_request', retryAfterSec: 3600, block: 3600, diag: d };
+      case 'format': return { reason: 'format', retryAfterSec: 3600, block: 3600, diag: d };      // формат ответа несовместим: нужен код, а не время
+      case 'redirect': return { reason: 'bad_request', retryAfterSec: 3600, block: 3600, diag: d };
+      case 'network': return { reason: 'network', retryAfterSec: 120, block: d.network === 'timeout' || d.network === 'reset' ? 120 : 300, diag: d };
+      default: return { reason: 'provider_error', retryAfterSec: 300, block: 300, diag: d };
+    }
+  }
+  /** Диагностическая запись об ошибке: только статус, класс и безопасная форма ответа (без ключей и значений). */
+  private async logFailure(scope: string, error: unknown, extra: Record<string, unknown> = {}) {
+    const d = error instanceof TrendseeError ? error.diag : undefined;
+    await logError(this.db, scope, d ? `Trendsee ${d.kind} HTTP ${d.status}${d.network ? ` ${d.network}` : ''}` : error, { details: { ...extra, ...(d ?? {}) } });
+  }
+  /** Баланс и цены с классификацией ошибки: сбой GET /v1/account больше не приводит к необработанному исключению. */
+  private async walletOrFail(): Promise<{ wallet: Wallet } | { fail: Unavailable; retryAfterSec?: number }> {
+    try { return { wallet: await this.walletCached() }; } catch (error) {
+      const info = this.handleError(error);
+      const d = error instanceof TrendseeError ? error.diag : undefined;
+      await this.db.query("INSERT INTO trendsee_ops (kind, op, mode, status, http_status, error_kind, diag) VALUES ('api','account',$1,'failed',$2,$3,$4::jsonb)", [this.cfg.mode, d?.status || null, d?.kind ?? 'unknown', d ? JSON.stringify(d) : null]);
+      if (info.block) await this.block(info.reason, info.block);
+      await this.logFailure('trendsee.account', error);
+      return { fail: info.reason, retryAfterSec: info.retryAfterSec };
+    }
   }
 
   // ---------- посты ----------
@@ -183,7 +214,9 @@ export class TrendseeService {
     try {
       const again = await this.serveCache(key, userId, 'evidence_research', false); // могли заполнить, пока брали блокировку
       if (again) { await unlock(); return again; }
-      const wallet = await this.walletCached();
+      const w = await this.walletOrFail();
+      if ('fail' in w) { await unlock(); return stale(w.fail, w.retryAfterSec); }
+      const wallet = w.wallet;
       const quoted = priceFromWallet(wallet, 'evidence_research', this.cfg.maxResults);
       if (quoted === null) { await unlock(); return stale('price_unknown'); }
       if (wallet.available_balance < quoted) { await this.block('balance', 6 * 3600); await unlock(); return stale('balance', 6 * 3600); }
@@ -204,7 +237,8 @@ export class TrendseeService {
         return { kind: 'ok', posts: await this.postsByIds(ids), fromCache: false, stale: false, credits: res.price_units, key };
       } catch (error) {
         const info = this.handleError(error);
-        await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? quoted : 0, error instanceof TrendseeError ? error.status : 503);
+        await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? quoted : 0, error instanceof TrendseeError ? error.status : 503, error);
+        await this.logFailure('trendsee.live', error, { op: 'evidence_research' });
         if (info.block) await this.block(info.reason, info.block);
         if (!(error instanceof TrendseeError)) await logError(this.db, 'trendsee.search', error, { details: { key } });
         await unlock(info.reason === 'rate_limit' ? `, retry_after = now() + interval '${Math.max(1, info.retryAfterSec ?? 30)} seconds'` : '');
@@ -214,6 +248,34 @@ export class TrendseeService {
       await unlock().catch(() => undefined);
       throw error;
     }
+  }
+
+  // ---------- диагностика (бесплатная) ----------
+  async clearBlock() { await this.db.query("DELETE FROM provider_state WHERE key IN ('blocked','wallet')"); }
+
+  /** Проверка подключения без списания кредитов: единственный внешний вызов — GET /v1/account. Платные поиски не выполняются. */
+  async status() {
+    const cfg = this.cfg;
+    const out: any = { mode: cfg.mode, baseHost: cfg.baseHost ?? null, keyPresent: Boolean(cfg.keyPresent), allowPaid: cfg.allowPaid, allowCache: cfg.allowCache,
+      caps: { daily: cfg.dailyCreditsCap, monthly: cfg.monthlyCreditsCap }, available: this.available(), blocked: await this.blocked(), account: null as any };
+    if (this.adapter && cfg.mode !== 'disabled') {
+      const t0 = Date.now();
+      try {
+        const w = await this.adapter.wallet();
+        await this.record({ kind: 'api', op: 'account', status: 'done', credits: 0 });
+        out.account = { ok: true, ms: Date.now() - t0, balance: w.available_balance, prices: w.operation_prices, evidenceQuote: priceFromWallet(w, 'evidence_research', cfg.maxResults), addQuote: priceFromWallet(w, 'spy_blogger_add') };
+      } catch (error) {
+        const d = error instanceof TrendseeError ? error.diag : { kind: 'unknown', status: 0 };
+        await this.db.query("INSERT INTO trendsee_ops (kind, op, mode, status, http_status, error_kind, diag) VALUES ('api','account',$1,'failed',$2,$3,$4::jsonb)", [cfg.mode, d.status || null, d.kind, JSON.stringify(d)]);
+        await this.logFailure('trendsee.account', error);
+        out.account = { ok: false, ms: Date.now() - t0, diag: d };
+      }
+    }
+    const sum = async (since: string) => Number((await this.db.query<{ s: number }>(`SELECT COALESCE(SUM(GREATEST(credits, CASE WHEN status IN ('reserved','unconfirmed') THEN credits_quoted ELSE 0 END)),0)::float8 AS s FROM trendsee_ops WHERE kind = 'api' AND status IN ('reserved','done','unconfirmed') AND mode = $1 AND created_at >= date_trunc('${since}', now())`, [cfg.mode]))[0].s);
+    out.spent = { day: await sum('day'), month: await sum('month') };
+    out.unconfirmed = (await this.db.query<{ n: number; c: number }>("SELECT count(*)::int AS n, COALESCE(sum(credits_quoted),0)::int AS c FROM trendsee_ops WHERE kind = 'api' AND status IN ('reserved','unconfirmed')"))[0];
+    out.recent = await this.db.query("SELECT id::int AS id, op, status, credits_quoted AS quoted, credits, http_status, error_kind, to_char(created_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') AS at FROM trendsee_ops WHERE kind = 'api' ORDER BY id DESC LIMIT 8");
+    return out;
   }
 
   // ---------- конкуренты ----------
@@ -226,7 +288,9 @@ export class TrendseeService {
     if (!av.ok) return { ok: false, reason: av.reason };
     const block = await this.blocked();
     if (block) return { ok: false, ...block };
-    const wallet = await this.walletCached();
+    const w = await this.walletOrFail();
+    if ('fail' in w) return { ok: false, reason: w.fail, retryAfterSec: w.retryAfterSec };
+    const wallet = w.wallet;
     const quoted = priceFromWallet(wallet, 'spy_blogger_add');
     if (quoted === null) return { ok: false, reason: 'price_unknown' };
     if (wallet.available_balance < quoted) { await this.block('balance', 6 * 3600); return { ok: false, reason: 'balance', retryAfterSec: 6 * 3600 }; }
@@ -246,7 +310,8 @@ export class TrendseeService {
       return { ok: true, bloggerId: res.blogger.blogger_id, subscribers: res.blogger.subscribers_count ?? null, credits: res.already_tracked ? 0 : res.price_units };
     } catch (error) {
       const info = this.handleError(error);
-      await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? quoted : 0, error instanceof TrendseeError ? error.status : 503);
+      await this.settle(op, this.uncertain(error) ? 'unconfirmed' : 'failed', this.uncertain(error) ? quoted : 0, error instanceof TrendseeError ? error.status : 503, error);
+        await this.logFailure('trendsee.live', error, { op: 'spy_blogger_add' });
       if (info.block) await this.block(info.reason, info.block);
       return { ok: false, reason: info.reason, retryAfterSec: info.retryAfterSec };
     }

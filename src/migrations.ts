@@ -351,6 +351,13 @@ INSERT INTO plan_limits (plan, key, value) VALUES
 ON CONFLICT DO NOTHING;
 `,
   },
+  {
+    id: 7,
+    sql: `
+ALTER TABLE trendsee_ops ADD COLUMN error_kind text;
+ALTER TABLE trendsee_ops ADD COLUMN diag jsonb;
+`,
+  },
 ];
 
 export async function migrate(db: Db) {
