@@ -7,6 +7,9 @@ import { parsePublicUrl, FetchBlockedError } from '../site/safeFetch.js';
 import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
+import { getLore, loreSummary, refreshPreliminary, saveLore, loreStats } from '../lore/lore.js';
+import { LORE_TEXT_KEYS } from '../lore/types.js';
+import { FIELD_HINT, LORE_TITLES, PROJECT_HINT, confirmHypotheses, isTextKey, parseMagnet, parseProject, setTextField } from '../lore/edit.js';
 import { CompetitorService, parseInstagram } from '../trendsee/competitors.js';
 import { RATING_REASONS, ScriptService, type GenResult, type RefineArg } from '../scripts/service.js';
 import { actionButtons, fullReplies, overview, publication, scriptBody, teleprompter, tips } from '../scripts/render.js';
@@ -34,6 +37,7 @@ const LOCKED: Record<string, { title: string; text: string }> = {
   review: { title: '🎬 Разобрать Reels', text: 'Разбор Reels пока недоступен. Он появится после подключения транскрибации и анализа роликов (следующие этапы).' },
 };
 
+type LoreKey = (typeof LORE_TEXT_KEYS)[number] | 'projects' | 'leadMagnets' | 'codeWords';
 export class BotEngine {
   private readonly queues = new Map<number, Promise<unknown>>();
   constructor(private readonly deps: EngineDeps) {}
@@ -135,9 +139,10 @@ export class BotEngine {
       case 'confirm': {
         const confirmed = profile.status === 'confirmed';
         const hasAssumptions = profile.knowledge.assumptions.length > 0;
-        return [{ text: profileText(profile) + (confirmed ? '' : '\n\nВсё верно?'), buttons: [
+        const loreNow = await getLore(this.deps.db, user.id);
+        return [{ text: profileText(profile) + `\n\n${loreSummary(loreNow, profile)}` + (confirmed ? '' : '\n\nВсё верно?'), buttons: [
           [b('confirm', 'ok', confirmed ? '⬅️ В меню' : '✅ Всё верно')],
-          [b('confirm', 'edit', '✏️ Изменить')],
+          [b('confirm', 'edit', '✏️ Изменить'), b('confirm', 'lore', '🧬 Лор компании')],
           ...(hasAssumptions ? [[b('confirm', 'drop', '🧹 Убрать предположения ИИ')]] : []),
         ] }];
       }
@@ -155,8 +160,10 @@ export class BotEngine {
           [b('create', 'trend', '🔥 На основе тренда')], [b('create', 'comp', '👥 На основе конкурента')], [b('create', 'idea', '💡 На свою тему')],
           [b('create', 'sset', '⚙️ Настройки сценария')], [b('create', 'home', '⬅️ В меню')]] }];
       case 'idea':
-        return [{ text: 'Напишите идею своими словами, например: «Хочу рассказать, почему нельзя экономить на фундаменте». Данные о компании я возьму из профиля.', buttons: [[b('idea', 'cancel', 'Отмена')]] }];
+        return [{ text: 'Напишите идею своими словами, например: «Хочу рассказать, почему нельзя экономить на фундаменте». Данные о компании я возьму из профиля.\nЕсли хотите список решений, добавьте строки «мотив → решение» (3–6 строк): так я не буду ничего придумывать за вас.', buttons: [[b('idea', 'cancel', 'Отмена')]] }];
       case 'sset': return this.settingsScript(user);
+      case 'lore': return this.loreScreen(user, profile);
+      case 'lore_edit': return this.loreEditPrompt(data);
       case 'scripts': return this.scriptsList(user);
       case 'comp': return this.compList(user);
       case 'comp_add':
@@ -222,6 +229,7 @@ export class BotEngine {
         return this.advance(user, data, 'confirm');
       case 'confirm':
         if (action === 'edit') return this.go(user, 'edit', {});
+        if (action === 'lore') return this.go(user, 'lore', {});
         if (action === 'drop') {
           await patchProfile(db, user.id, { knowledge: { ...profile.knowledge, assumptions: [] } });
           return [{ text: 'Предположения ИИ убраны из профиля.' }, ...await this.go(user, 'confirm', {})];
@@ -261,6 +269,16 @@ export class BotEngine {
         } catch { /* неизвестное значение игнорируется */ }
         return this.go(user, 'sset', {});
       }
+      case 'lore': {
+        if (action === 'home') return this.go(user, 'confirm', {});
+        if (action === 'okall') { await saveLore(db, user.id, confirmHypotheses(await getLore(db, user.id))); return this.go(user, 'lore', {}); }
+        const mg = /^mg:(\d+)$/.exec(action);
+        if (mg) { const l = await getLore(db, user.id); const m = l.leadMagnets[Number(mg[1])]; if (m) { m.confirmed = !m.confirmed; await saveLore(db, user.id, l); } return this.go(user, 'lore', {}); }
+        const e = /^e:(\w+)$/.exec(action);
+        if (e && (isTextKey(e[1]) || e[1] === 'projects' || e[1] === 'leadMagnets')) return this.go(user, 'lore_edit', { key: e[1] });
+        return this.render(user, step, data);
+      }
+      case 'lore_edit': return this.go(user, 'lore', {});
       case 'scripts': return this.go(user, 'menu', {});
       case 'comp': {
         if (action === 'home') return this.go(user, 'menu', {});
@@ -360,6 +378,7 @@ export class BotEngine {
           assumptions: k.assumptions.length ? k.assumptions : nicheAssumptions(profile.niche ?? 'build', sub).map(a => ({ ...a })),
         };
         await patchProfile(db, user.id, { description: clean(text, 600), knowledge });
+        await refreshPreliminary(db, user.id);
         return this.advance(user, data, 'region');
       }
       case 'region':
@@ -376,6 +395,22 @@ export class BotEngine {
         for (const item of all.slice(0, max)) if (parseInstagram(item)) await this.deps.competitors.addPending(user, item);
         const note = all.length > max ? [{ text: `Сохранил первых ${max}: столько позволяет ваш тариф.` }] : [];
         return [...note, ...await this.advance(user, data, 'confirm')];
+      }
+      case 'lore_edit': {
+        const key = String(data.key);
+        let lore = await getLore(db, user.id);
+        if (key === 'projects') {
+          const p = parseProject(text);
+          if ('error' in p) return [{ text: p.error }];
+          lore = { ...lore, projects: [...lore.projects.filter(x => x.id !== p.id), p].slice(-8) };
+        } else if (key === 'leadMagnets') {
+          const m = parseMagnet(text);
+          if ('error' in m) return [{ text: m.error ?? 'Ошибка формата.' }];
+          lore = { ...lore, leadMagnets: [...lore.leadMagnets.filter(x => x.codeWord !== m.codeWord), { name: m.name, description: m.description, codeWord: m.codeWord, confirmed: false }].slice(-8),
+            codeWords: [...lore.codeWords.filter(x => x.word !== m.codeWord), { word: m.codeWord, action: m.name }].slice(-12) };
+        } else if (isTextKey(key)) lore = setTextField(lore, key, text);
+        await saveLore(db, user.id, lore);
+        return [{ text: key === 'leadMagnets' ? 'Сохранено. Пока вы не подтвердите, что материал существует, он не будет упоминаться в роликах.' : 'Сохранено.' }, ...await this.go(user, 'lore', {})];
       }
       case 'idea': {
         const res = await this.deps.scripts.generate(user, { kind: 'idea', idea: text });
@@ -512,6 +547,24 @@ export class BotEngine {
     }
   }
 
+  private async loreScreen(user: User, profile: Profile): Promise<Reply[]> {
+    const lore = await getLore(this.deps.db, user.id);
+    const mark = (k: LoreKey) => (k === 'projects' ? lore.projects.length : k === 'leadMagnets' ? lore.leadMagnets.length : k === 'codeWords' ? lore.codeWords.length : (lore.fields[k]?.length ?? 0)) ? (isTextKey(k) && lore.fields[k]!.some(i => i.status === 'hypothesis') ? '💡' : '✅') : '➖';
+    const keys: LoreKey[] = [...LORE_TEXT_KEYS, 'projects', 'leadMagnets'];
+    const rows: Button[][] = [];
+    for (let i = 0; i < keys.length; i += 2) rows.push(keys.slice(i, i + 2).map(k => b('lore', `e:${k}`, `${mark(k)} ${LORE_TITLES[k]}`)));
+    const magnets = lore.leadMagnets.map((m, i) => [b('lore', `mg:${i}`, `${m.confirmed ? '✅' : '⚠️'} «${m.codeWord ?? '—'}» · ${m.name.slice(0, 28)}`)]);
+    const st = loreStats(lore, profile);
+    return [{ text: `🧬 Лор компании\nЗаполнено ${st.filled} из ${st.total}. ✅ подтверждено, 💡 гипотеза (проверьте), ➖ пусто.\nЛид-магниты участвуют в роликах только после вашего подтверждения, что материал существует и вы можете его отправить (⚠️ → ✅).\nНичего придумывать не нужно: пустые поля остаются пустыми.`,
+      buttons: [...rows, ...magnets, ...(st.hypotheses ? [[b('lore', 'okall', '✅ Подтвердить все гипотезы')]] : []), [b('lore', 'home', '⬅️ Назад')]] }];
+  }
+  private loreEditPrompt(data: Record<string, any>): Reply[] {
+    const k = String(data.key);
+    const hint = k === 'projects' ? PROJECT_HINT : k === 'leadMagnets' ? 'Формат: кодовое слово — название — что получит человек. Например: «чеклист — Чек-лист приёмки — PDF на 2 страницы». Материал будет считаться несуществующим, пока вы не подтвердите его кнопкой.'
+      : isTextKey(k) ? `${FIELD_HINT[k] ?? ''}\nНапишите текст (по строке на пункт) или «-», чтобы очистить.` : '';
+    return [{ text: `${(LORE_TITLES as Record<string, string>)[k] ?? k}\n${hint}`, buttons: [[b('lore_edit', 'cancel', 'Отмена')]] }];
+  }
+
   private async scriptsList(user: User): Promise<Reply[]> {
     const rows = await this.deps.scripts.list(user.id);
     if (!rows.length) return [{ text: '📚 Мои сценарии\nПока пусто. Создайте первый сценарий — он появится здесь.', buttons: [[b('scripts', 'home', '⬅️ В меню')]] }];
@@ -568,6 +621,7 @@ export class BotEngine {
         sources: result.knowledge.sources,
       };
       await patchProfile(db, user.id, { knowledge, site_status: 'ok', site_error: null });
+      await refreshPreliminary(db, user.id);
       const summary = `Изучил страниц сайта: ${result.pagesRead}.\n\n${knowledgeText(knowledge)}\n\nВсё это можно будет проверить и исправить на экране подтверждения.`;
       const rest = !profile.description && !knowledge.facts.length
         ? await this.go(user, 'manual', data)

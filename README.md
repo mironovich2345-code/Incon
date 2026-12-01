@@ -18,4 +18,6 @@ Healthcheck: `GET /health` (200 при живой БД, 503 иначе). Оши�
 
 Этап 2 (RS-02): Trendsee (mock по умолчанию), Топ-10 Reels, ежедневная рассылка, конкуренты — `docs/rs02-report.md`, `docs/economics.md`.
 
+Этап 3 (RS-03): сценарист, лор компании, методология продюсера — `docs/rs03-report.md`, `docs/methodology-import.md`, `docs/demo-scripts.md`.
+
 Документы: `docs/architecture.md`, `docs/reuse.md`, `docs/trendsee.md`, `docs/risks.md`, `docs/test-report.md`.

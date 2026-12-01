@@ -8,7 +8,9 @@
     "start": "node dist/index.js",
     "economics": "tsx src/economicsCli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "admin": "tsx src/cli/admin.ts",
+    "demo": "tsx src/cli/demo.ts"
   },
   "repository": {
     "type": "git",

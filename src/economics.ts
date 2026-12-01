@@ -51,3 +51,39 @@ export function table(subs = [10, 100, 500, 1000], creditRub?: number): string {
   const rub = creditRub ? `\nПри заданной цене кредита ${creditRub} ₽: ${rows.map(r => `${r.subscribers} подписч. → ${f(r.totalWithCache * creditRub)} ₽/мес`).join('; ')}.` : '';
   return [head, '|---|---|---|---|---|---|---|', ...lines].join('\n') + rub;
 }
+
+// ---------------- RS-03: полная себестоимость с учётом сценариста ----------------
+/** Все значения — параметры модели. Не подтверждённые поставщиками значения подставлены как примеры: замените реальными. */
+export interface FullCostParams {
+  subscribers: number; priceRub: number;
+  /** Генерации сценариев на пользователя в месяц (тариф до 60; доработки тоже считаются) и доля исправлений со вторым платным вызовом. */
+  scriptsPerUser: number; repairShare: number;
+  /** Токены одной генерации (оценка) и цены модели, USD за 1 млн токенов. */
+  inTokens: number; outTokens: number; priceInUsd: number; priceOutUsd: number;
+  /** Курс и цена кредита Trendsee в рублях (не подтверждены). */
+  usdRub: number; creditRub: number;
+  /** Инфраструктура в месяц, USD, и комиссия платёжной системы, доля (не подтверждены). */
+  infraUsd: number; paymentFee: number;
+}
+export const defaultFullCost: Omit<FullCostParams, 'subscribers'> = {
+  priceRub: 990, scriptsPerUser: 30, repairShare: 0.15, inTokens: 3500, outTokens: 1800, priceInUsd: 0.4, priceOutUsd: 1.6,
+  usdRub: 90, creditRub: 1, infraUsd: 20, paymentFee: 0.04,
+};
+export const scriptCostUsd = (p: Pick<FullCostParams, 'inTokens' | 'outTokens' | 'priceInUsd' | 'priceOutUsd'>) => (p.inTokens * p.priceInUsd + p.outTokens * p.priceOutUsd) / 1e6;
+
+export interface FullCostRow { subscribers: number; llmRub: number; trendRub: number; infraRub: number; feeRub: number; totalRub: number; marginRub: number; marginPct: number; scriptUsd: number }
+export function fullCost(p: FullCostParams): FullCostRow {
+  const scriptUsd = scriptCostUsd(p);
+  const llmRub = p.scriptsPerUser * (1 + p.repairShare) * scriptUsd * p.usdRub;
+  const trendRub = model({ ...defaultParams, subscribers: p.subscribers }).perUserWithCache * p.creditRub;
+  const infraRub = (p.infraUsd * p.usdRub) / p.subscribers;
+  const feeRub = p.priceRub * p.paymentFee;
+  const totalRub = llmRub + trendRub + infraRub + feeRub;
+  return { subscribers: p.subscribers, llmRub, trendRub, infraRub, feeRub, totalRub, marginRub: p.priceRub - totalRub, marginPct: ((p.priceRub - totalRub) / p.priceRub) * 100, scriptUsd };
+}
+export function fullCostTable(subs = [10, 100, 500, 1000], over: Partial<FullCostParams> = {}): string {
+  const rows = subs.map(n => fullCost({ ...defaultFullCost, ...over, subscribers: n }));
+  const r2 = (x: number) => x.toFixed(2).replace('.', ',');
+  return ['| Подписчиков | LLM, ₽ | Тренды Trendsee, ₽ | Инфраструктура, ₽ | Комиссия, ₽ | Итого, ₽ | Маржа с 990 ₽ | Маржа, % |', '|---|---|---|---|---|---|---|---|',
+    ...rows.map(r => `| ${r.subscribers} | ${r2(r.llmRub)} | ${r2(r.trendRub)} | ${r2(r.infraRub)} | ${r2(r.feeRub)} | ${r2(r.totalRub)} | ${r2(r.marginRub)} | ${r.marginPct.toFixed(0)}% |`)].join('\n');
+}

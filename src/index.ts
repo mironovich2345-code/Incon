@@ -9,8 +9,9 @@ import { OfflineProvider } from './providers/offline.js';
 import { OpenAiProvider } from './providers/openai.js';
 import { OfflineScriptProvider } from './scripts/offline.js';
 import { OpenAiScriptProvider } from './scripts/openai.js';
-import { syntheticAllowed } from './app.js';
+import { effectiveTrendseeMode, syntheticAllowed } from './app.js';
 import { syncPreliminary } from './scripts/library.js';
+import { syncMethodology } from './methodology/producer.js';
 import { SiteAnalyzer } from './site/analyzer.js';
 import { SafeFetcher } from './site/safeFetch.js';
 import { createBot, sendReplies } from './telegram.js';
@@ -26,10 +27,13 @@ async function main() {
     ? new OpenAiProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
     : new OfflineProvider();
   await syncPreliminary(db);
+  await syncMethodology(db);
   const synthetic = syntheticAllowed(config);
   // В рабочей среде mock Trendsee отключается: синтетические ролики обычным пользователям не показываются.
   const trendsee = trendseeConfig(config);
-  if (trendsee.mode === 'mock' && !synthetic) { trendsee.mode = 'disabled'; console.warn(JSON.stringify({ level: 'warn', msg: 'TRENDSEE_MODE=mock отключён в production (ALLOW_SYNTHETIC=false)' })); }
+  const requested = trendsee.mode;
+  trendsee.mode = effectiveTrendseeMode(trendsee.mode, synthetic);
+  if (requested === 'mock' && trendsee.mode === 'disabled') { console.warn(JSON.stringify({ level: 'warn', msg: 'TRENDSEE_MODE=mock отключён в production (ALLOW_SYNTHETIC=false)' })); }
   const adapter = createAdapter({ mode: trendsee.mode, base: config.TRENDSEE_API_BASE, key: config.TRENDSEE_API_KEY });
   const scriptProvider = config.LLM_PROVIDER === 'openai'
     ? new OpenAiScriptProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_SCRIPT_MODEL ?? config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })

@@ -2,6 +2,7 @@ import type { Incoming, Reply } from '../src/bot/engine.js';
 import { buildServices } from '../src/app.js';
 import { OfflineScriptProvider } from '../src/scripts/offline.js';
 import { syncPreliminary } from '../src/scripts/library.js';
+import { syncMethodology } from '../src/methodology/producer.js';
 import type { ScriptProvider } from '../src/scripts/types.js';
 import { MockTrendsee, type TrendseeAdapter } from '../src/trendsee/adapter.js';
 import { defaultTrendseeConfig, type TrendseeConfig } from '../src/trendsee/service.js';
@@ -52,6 +53,7 @@ export async function makeEnv(opts: { pages?: Record<string, FakePage>; llm?: Ll
   const adapter = opts.adapter === undefined ? new MockTrendsee({ now: opts.now }) : opts.adapter;
   const services = buildServices({ db, analyzer, adapter, trendsee: { ...defaultTrendseeConfig, ...opts.trendsee }, globalDailyCapMicro: opts.cap ?? 5_000_000, now: opts.now, scriptProvider: opts.scriptProvider === undefined ? new OfflineScriptProvider() : opts.scriptProvider, syntheticAllowed: opts.syntheticAllowed });
   await syncPreliminary(db);
+  await syncMethodology(db);
   const engine = services.engine;
   let seq = 1000;
   const send = async (tg: number, input: { text?: string; cb?: string; updateId?: number }): Promise<Reply[]> =>

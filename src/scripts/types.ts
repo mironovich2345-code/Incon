@@ -1,3 +1,4 @@
+import type { Lore, Project } from '../lore/types.js';
 import { z } from 'zod';
 
 export const GOALS = { reach: 'Охваты', subscribers: 'Подписчики', trust: 'Доверие', leads: 'Заявки', sales: 'Продажи' } as const;
@@ -24,6 +25,15 @@ export interface Formula {
   /** hook — варианты хуков (выбирается один), beats — тело, finale — варианты завершения. */
   hooks: string[]; beats: Beat[]; finale: string[];
   structure: string[]; examples: string[]; mistakes: string[]; ctaRules: string;
+  /** Происхождение: producer — авторская методология; preliminary — универсальная временная; adapted/developer — адаптация разработчика. */
+  origin?: 'producer' | 'preliminary' | 'adapted' | 'developer';
+  /** Хронометраж и объём исходной формулы: переопределяют общие настройки длительности. */
+  timing?: { sec: [number, number]; words: [number, number] };
+  blocks?: { name: string; goal: string; from: number; to: number }[];
+  /** Оригинальные правила формулы и отдельно — адаптация разработчика для других отраслей (не выдаётся за авторское). */
+  rules?: string[]; adaptedRules?: string[];
+  /** Какие данные клиента нужны, чтобы формула применялась без выдумывания: подтверждённый проект и/или список решений с мотивами. */
+  requires?: ('project' | 'points')[];
 }
 export const formulaSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,60}$/), version: z.string().regex(/^\d+\.\d+\.\d+$/), title: z.string().min(3).max(120),
@@ -35,6 +45,11 @@ export const formulaSchema = z.object({
   beats: z.array(z.object({ label: z.string().max(60), guide: z.string().max(400), say: z.array(z.string().min(3).max(300)).min(1).max(6) })).min(1).max(8),
   finale: z.array(z.string().min(3).max(300)).min(1).max(5),
   structure: z.array(z.string().max(200)).min(1).max(12), examples: z.array(z.string().max(400)).max(10), mistakes: z.array(z.string().max(300)).max(10), ctaRules: z.string().max(600),
+  origin: z.enum(['producer', 'preliminary', 'adapted', 'developer']).optional(),
+  timing: z.object({ sec: z.tuple([z.number(), z.number()]), words: z.tuple([z.number(), z.number()]) }).optional(),
+  blocks: z.array(z.object({ name: z.string().max(80), goal: z.string().max(200), from: z.number(), to: z.number() })).max(12).optional(),
+  rules: z.array(z.string().max(400)).max(30).optional(), adaptedRules: z.array(z.string().max(400)).max(30).optional(),
+  requires: z.array(z.enum(['project', 'points'])).optional(),
 });
 
 /** Уровни полноты данных об источнике. */
@@ -68,19 +83,25 @@ export interface ScriptDoc extends ModelScript {
   formulaId: string; formulaVersion: string; formulaStatus: FormulaStatus; formulaTitle: string;
   source: { kind: SourceMaterial['kind']; level: SourceLevel; account?: string | null; url?: string | null; views?: number | null };
   teleprompter: string; warnings: string[];
+  /** Хронометраж формулы продюсера (переопределяет выбранную длительность). */
+  timing?: { sec: [number, number]; words: [number, number] };
 }
 
 export interface CompanyContext {
   company: string; niche: 'build' | 'prod'; subniche: string; services: string[]; products: string[]; positioning: string[]; advantages: string[];
   audience: string; region: string | null; goalText: string | null; description: string | null;
 }
+export interface Point { motive: string; decision: string }
 export interface GenerateInput {
+  lore: Lore; project?: Project; points?: Point[];
+  /** Правила методологии: оригинальные правила продюсера и адаптации разработчика хранятся и передаются раздельно. */
+  rules?: { producer: string[]; adapted: string[] };
   company: CompanyContext; settings: ScriptSettings & { goal: Goal }; formula: Formula; source: SourceMaterial; topic: string;
   /** Номер варианта: для детерминированного выбора хука/формулировок в тестовом режиме. */
   variant: number; violations?: string[];
 }
 export type RefineKind = 'hook' | 'simpler' | 'selling';
-export interface RefineInput { doc: ScriptDoc; kind: RefineKind; company: CompanyContext; formula: Formula; variant: number }
+export interface RefineInput { lore: Lore; doc: ScriptDoc; kind: RefineKind; company: CompanyContext; formula: Formula; variant: number }
 export interface ScriptProvider {
   readonly name: string; readonly model: string; readonly promptVersion: string;
   /** true для тестового провайдера: результат не является результатом реальной модели. */

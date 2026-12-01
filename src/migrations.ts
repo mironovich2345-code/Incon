@@ -281,6 +281,35 @@ UPDATE plan_limits SET value = 20 WHERE plan = 'standard' AND key = 'reel_analys
 INSERT INTO plan_limits (plan, key, value) VALUES ('trial','free_scripts',1), ('standard','free_scripts',1) ON CONFLICT DO NOTHING;
 `,
   },
+  {
+    id: 5,
+    sql: `
+ALTER TABLE profiles ADD COLUMN lore jsonb NOT NULL DEFAULT '{}'::jsonb;
+CREATE TABLE methodology_items (
+  id text NOT NULL,
+  version text NOT NULL,
+  type text NOT NULL,
+  origin text NOT NULL,
+  scope text NOT NULL DEFAULT 'universal',
+  visibility text NOT NULL DEFAULT 'public',
+  source text NOT NULL,
+  derived_from text,
+  data jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (id, version)
+);
+CREATE TABLE script_evaluations (
+  id bigserial PRIMARY KEY,
+  script_id bigint NOT NULL REFERENCES scripts(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  evaluator text NOT NULL,
+  scores jsonb NOT NULL,
+  notes text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (script_id, version, evaluator)
+);
+`,
+  },
 ];
 
 export async function migrate(db: Db) {

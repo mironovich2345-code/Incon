@@ -17,6 +17,9 @@ export function trendseeConfig(c: Config): TrendseeConfig {
 /** Синтетические данные (mock Trendsee, тестовый генератор сценариев) в рабочей среде обычным пользователям недоступны. */
 export function syntheticAllowed(c: Pick<Config, 'NODE_ENV' | 'ALLOW_SYNTHETIC'>) { return c.NODE_ENV !== 'production' || c.ALLOW_SYNTHETIC === 'true'; }
 
+/** Эффективный режим Trendsee: mock в рабочей среде отключается, чтобы синтетические ролики не попали к пользователям. */
+export function effectiveTrendseeMode(mode: 'disabled' | 'mock' | 'live', synthetic: boolean): 'disabled' | 'mock' | 'live' { return mode === 'mock' && !synthetic ? 'disabled' : mode; }
+
 export function buildServices(o: { db: Db; analyzer: SiteAnalyzerPort; adapter: TrendseeAdapter | null; trendsee: TrendseeConfig; globalDailyCapMicro: number; now?: () => number; scriptProvider?: ScriptProvider | null; syntheticAllowed?: boolean }) {
   const trends = new TrendseeService(o.db, o.adapter, o.trendsee, o.now);
   const digest = new DigestService(o.db, trends, o.now);

@@ -30,12 +30,16 @@ export async function getFormula(db: Db, id: string, version: string): Promise<F
 }
 
 const h = (s: string) => createHash('sha256').update(s).digest().readUInt32BE(0);
-export interface SelectInput { topic: string; text?: string; niche: 'build' | 'prod'; goal: Goal; format: Format; exclude?: string[]; variant?: number }
+export interface SelectInput { topic: string; text?: string; niche: 'build' | 'prod'; goal: Goal; format: Format; exclude?: string[]; variant?: number; hasProject?: boolean; pointsCount?: number }
+export const MIN_POINTS = 3;
+/** Формула применима, только если у клиента есть данные, которые она требует: подтверждённый проект и/или список решений от самого клиента. */
+export const eligible = (f: Formula, i: Pick<SelectInput, 'hasProject' | 'pointsCount'>) => (f.requires ?? []).every(r => (r === 'project' ? Boolean(i.hasProject) : (i.pointsCount ?? 0) >= MIN_POINTS));
 
 /** Выбор одной формулы под тему, нишу, цель и формат. В запрос уходит только она. */
 export function selectFormula(formulas: Formula[], i: SelectInput): { formula: Formula; score: number; why: string[] } {
   const text = `${i.topic} ${i.text ?? ''}`.toLowerCase().replace(/ё/g, 'е');
-  const pool = formulas.filter(f => !(i.exclude ?? []).includes(f.id));
+  const topical = (f: Formula) => f.triggers.some(t => text.includes(t.toLowerCase().replace(/ё/g, 'е')));
+  const pool = formulas.filter(f => !(i.exclude ?? []).includes(f.id) && eligible(f, i) && (!f.requires?.includes('project') || topical(f)));
   const list = pool.length ? pool : formulas;
   if (!list.length) throw new Error('Библиотека формул пуста.');
   const scored = list.map(f => {
@@ -46,7 +50,9 @@ export function selectFormula(formulas: Formula[], i: SelectInput): { formula: F
     if (f.goals.includes(i.goal)) { score += 2; why.push('цель'); }
     if (f.formats.includes(i.format)) { score += 2; why.push('формат'); }
     if (f.niches.includes(i.niche) || f.niches.includes('*')) score += 1;
-    if (f.status === 'approved') { score += 3; why.push('утверждённая'); }
+    if (f.status === 'approved' && hits.length) { score += 3; why.push('утверждённая'); }
+    // Приоритет методологии продюсера: подходящая формула продюсера выигрывает у универсальных резервных.
+    if (f.origin === 'producer' && (hits.length > 0 || (f.requires?.includes('points') && (i.pointsCount ?? 0) >= MIN_POINTS))) { score += 12; why.push('методология продюсера'); }
     return { f, score, why, tie: h(`${f.id}|${i.topic}|${i.variant ?? 0}`) };
   }).sort((a, b) => b.score - a.score || a.tie - b.tie);
   const top = scored[0];
@@ -102,7 +108,7 @@ export function validateFormulas(items: unknown[], opts: { approve?: boolean } =
     if (!parsed.success) { errors.push({ index, id: typeof obj.id === 'string' ? obj.id : undefined, problems: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) }); return; }
     const f = parsed.data as Formula;
     const unsafe = JSON.stringify(f);
-    if (/ignore (all )?previous|игнорируй (все )?предыдущ|system prompt|системн\w+ промпт/i.test(unsafe)) { errors.push({ index, id: f.id, problems: ['Текст содержит похожую на инструкцию модели фразу — проверьте файл.'] }); return; }
+    if (/ignore (all )?previous|игнорируй (все )?предыдущ|system prompt|системн[\p{L}\p{N}_]+ промпт/iu.test(unsafe)) { errors.push({ index, id: f.id, problems: ['Текст содержит похожую на инструкцию модели фразу — проверьте файл.'] }); return; }
     ok.push(f);
   });
   return { ok, errors };

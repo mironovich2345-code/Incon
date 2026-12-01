@@ -6,13 +6,19 @@ import { nicheAssumptions, subTitle } from '../niches.js';
 import { neutralizeInjection } from '../site/sanitize.js';
 import { getProfile, type Profile, type User } from '../store.js';
 import { ProviderError } from '../providers/openai.js';
+import { getLore, loreAllowedText, preliminaryLore, confirmed } from '../lore/lore.js';
+import type { Lore, Project } from '../lore/types.js';
+import { loadUniversalRules } from '../methodology/producer.js';
+import { referenceTexts } from '../methodology/importProducer.js';
+import { parseIdea } from './points.js';
+import { autoScores, CRITERIA, type Scores } from './evaluate.js';
 import { getFormula, loadActive, selectFormula } from './library.js';
 import { topicPhrase } from './offline.js';
 import { NoTranscripts, type TranscriptProvider } from './transcripts.js';
 import {
   DEFAULT_SETTINGS, DURATIONS, FORMATS, GOALS, STYLES,
   type CompanyContext, type DurationKey, type Format, type Formula, type Goal, type ModelScript, type RefineKind, type ScriptDoc, type ScriptProvider,
-  type ScriptSettings, type SourceLevel, type SourceMaterial, type Style,
+  type Point, type ScriptSettings, type SourceLevel, type SourceMaterial, type Style,
 } from './types.js';
 import { composeTeleprompter, estimateSeconds, markers, spokenWords, validateScript, type Violation } from './validate.js';
 
@@ -67,27 +73,38 @@ export class ScriptService {
     return { company: p.company_name ?? 'компания', niche, subniche: sub, services: f('services').slice(0, 8), products: f('products').slice(0, 8), positioning: f('positioning').slice(0, 4),
       advantages: f('advantages').slice(0, 6), audience, region: p.region, goalText: p.goals, description: p.description };
   }
-  private static allowedText(c: CompanyContext, idea?: string) {
-    return [c.company, c.subniche, ...c.services, ...c.products, ...c.positioning, ...c.advantages, c.description ?? '', c.region ?? '', c.goalText ?? '', idea ?? ''].join(' \n ');
+  private static allowedText(c: CompanyContext, lore: Lore, idea?: string, points?: Point[]) {
+    return [c.company, c.subniche, ...c.services, ...c.products, ...c.positioning, ...c.advantages, c.description ?? '', c.region ?? '', c.goalText ?? '', idea ?? '',
+      ...(points ?? []).flatMap(p => [p.motive, p.decision]), loreAllowedText(lore)].join(' \n ');
+  }
+  /** Подходящий подтверждённый проект клиента: по пересечению слов с темой, иначе наиболее подробный. */
+  private static pickProject(lore: Lore, topic: string): Project | undefined {
+    const list = lore.projects.filter(p => p.confirmed);
+    if (!list.length) return undefined;
+    const st = (t: string) => t.toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я0-9]+/).filter(w => w.length >= 4).map(w => w.slice(0, 5));
+    const want = new Set(st(topic));
+    const score = (p: Project) => st(`${p.name} ${p.geography ?? ''}`).filter(x => want.has(x)).length * 10 + p.solutions.length * 2 + p.facts.length;
+    return [...list].sort((a, b) => score(b) - score(a))[0];
   }
   private goalFor(p: Profile, s: ScriptSettings): Goal { return s.goal ?? GOAL_FROM_TEXT.find(([re]) => re.test(p.goals ?? ''))?.[1] ?? 'trust'; }
 
-  private async sourceFor(user: User, req: GenRequest): Promise<{ source: SourceMaterial; topic: string; error?: string }> {
+  private async sourceFor(user: User, req: GenRequest): Promise<{ source: SourceMaterial; topic: string; points: Point[]; error?: string }> {
     if (req.kind === 'idea') {
-      const clean = neutralizeInjection(req.idea.replace(/\s+/g, ' ').trim().slice(0, 600));
-      return { source: { kind: 'idea', level: 'none', text: '' }, topic: clean.text, error: clean.text.length < 8 ? 'Опишите идею чуть подробнее — хотя бы одним предложением.' : undefined };
+      const parsed = parseIdea(req.idea.slice(0, 1500));
+      const topic = parsed.topic || (parsed.points.length ? 'решения' : '');
+      return { source: { kind: 'idea', level: 'none', text: '' }, topic, points: parsed.points, error: topic.length < 5 && !parsed.points.length ? 'Опишите идею чуть подробнее — хотя бы одним предложением.' : undefined };
     }
     // Ролик можно использовать, только если он показан этому пользователю (подборка) или принадлежит аккаунту из его списка конкурентов.
     const [post] = await this.db.query<{ id: number; url: string | null; account: string | null; caption: string | null; views: number | null; ok: boolean }>(
       `SELECT p.id::int AS id, p.url, p.account, p.caption, p.views,
          (EXISTS (SELECT 1 FROM digest_items d WHERE d.user_id = $1 AND d.post_id = p.id) OR EXISTS (SELECT 1 FROM competitors c WHERE c.user_id = $1 AND c.username = p.account)) AS ok
        FROM trend_posts p WHERE p.id = $2`, [user.id, req.postId]);
-    if (!post || !post.ok) return { source: { kind: req.kind, level: 'none', text: '' }, topic: '', error: 'Этот ролик недоступен для вашего профиля.' };
+    if (!post || !post.ok) return { source: { kind: req.kind, level: 'none', text: '' }, topic: '', points: [], error: 'Этот ролик недоступен для вашего профиля.' };
     const transcript = post.url ? await this.transcripts.getTranscript(post.url).catch(() => null) : null;
     const rawText = transcript ?? post.caption ?? '';
     const text = neutralizeInjection(rawText).text.slice(0, 1500);
     const level: SourceLevel = transcript ? 'transcript' : text.length >= 20 ? 'description' : 'metadata';
-    return { source: { kind: req.kind, level, text, account: post.account, url: post.url, views: post.views, postId: post.id }, topic: text ? topicPhrase(text.split(/[.!?\n]/)[0]) : '' };
+    return { source: { kind: req.kind, level, text, account: post.account, url: post.url, views: post.views, postId: post.id }, topic: '', points: [] };  // тема — своя ниша клиента: чужая подпись служит только вдохновением и подбором формулы, но не цитируется
   }
 
   private buildDoc(m: ModelScript, c: { formula: Formula; settings: ScriptSettings & { goal: Goal }; source: SourceMaterial }): ScriptDoc {
@@ -95,11 +112,23 @@ export class ScriptService {
     return { ...m, goal: c.settings.goal, durationKey: c.settings.duration, durationSec: estimateSeconds(words), words,
       formulaId: c.formula.id, formulaVersion: c.formula.version, formulaStatus: c.formula.status, formulaTitle: c.formula.title,
       source: { kind: c.source.kind, level: c.source.level, account: c.source.account, url: c.source.url, views: c.source.views },
-      teleprompter: composeTeleprompter(m), warnings: [], missingFacts: [...new Set([...m.missingFacts, ...markers(composeTeleprompter(m))])].slice(0, 8) };
+      timing: c.formula.timing, teleprompter: composeTeleprompter(m), warnings: [], missingFacts: [...new Set([...m.missingFacts, ...markers(composeTeleprompter(m))])].slice(0, 8) };
   }
-  private check(m: ModelScript, ctx: CompanyContext, settings: ScriptSettings, source: SourceMaterial, idea?: string): Violation[] {
-    return validateScript(m, { durationKey: settings.duration, allowedText: ScriptService.allowedText(ctx, idea),
-      foreignText: source.kind === 'idea' ? undefined : source.text, foreignNames: source.account ? [source.account] : [] });
+  private async check(m: ModelScript, x: { ctx: CompanyContext; lore: Lore; settings: ScriptSettings; source: SourceMaterial; formula: Formula; idea?: string; points?: Point[] }): Promise<Violation[]> {
+    const own = x.lore.clientKey ?? '';
+    const others = await this.db.query<{ data: { text?: string } }>("SELECT data FROM methodology_items WHERE visibility = 'private' AND type IN ('hook','reference_script') AND scope <> $1", [`client:${own}`]);
+    return validateScript(m, {
+      durationKey: x.settings.duration, allowedText: ScriptService.allowedText(x.ctx, x.lore, x.idea, x.points),
+      foreignText: x.source.kind === 'idea' ? undefined : x.source.text, foreignNames: x.source.account ? [x.source.account] : [],
+      wordRange: x.formula.timing?.words, hookMaxWords: x.formula.blocks ? 40 : undefined, bannedPhrases: confirmed(x.lore, 'bannedPhrases'),
+      confirmedCodeWords: x.lore.leadMagnets.filter(l => l.confirmed && l.codeWord).map(l => l.codeWord!.toLowerCase()),
+      ownReferences: own ? await referenceTexts(this.db, own) : [], ownHooks: x.lore.hookBank, otherPrivate: others.map(r => r.data.text ?? '').filter(Boolean),
+    });
+  }
+  private async loadCtx(user: User) {
+    const profile = await getProfile(this.db, user.id);
+    const lore = preliminaryLore(profile, await getLore(this.db, user.id));
+    return { profile, lore, ctx: ScriptService.context(profile), rules: await loadUniversalRules(this.db) };
   }
 
   // ---------- задания и бюджет ----------
@@ -164,28 +193,30 @@ export class ScriptService {
     const av = this.available();
     if (!av.ok) return { kind: 'unavailable', message: av.reason };
     const provider = this.provider!;
-    const profile = await getProfile(this.db, user.id);
+    const { profile, lore, ctx, rules } = await this.loadCtx(user);
     const settingsRaw = await this.getSettings(user.id);
     const settings = { ...settingsRaw, goal: this.goalFor(profile, settingsRaw) };
-    const { source, topic: srcTopic, error } = await this.sourceFor(user, req);
+    const { source, topic: srcTopic, points, error } = await this.sourceFor(user, req);
     if (error) return { kind: 'input', message: error };
-    const ctx = ScriptService.context(profile);
     const topic = srcTopic || ctx.subniche;
-    const idea = req.kind === 'idea' ? topic : undefined;
+    const idea = req.kind === 'idea' ? [topic, ...points.flatMap(p => [p.motive, p.decision])].join(' ') : undefined;
+    const project = ScriptService.pickProject(lore, `${topic} ${source.text}`);
     const formulas = await loadActive(this.db);
-    const sel = selectFormula(formulas, { topic, text: source.text, niche: ctx.niche, goal: settings.goal, format: settings.format });
-    const key = sha('gen', user.id, req.kind, req.kind === 'idea' ? topic : req.postId, settings);
+    const sel = selectFormula(formulas, { topic, text: `${source.text} ${points.length ? 'решения' : ''}`, niche: ctx.niche, goal: settings.goal, format: settings.format, hasProject: Boolean(project), pointsCount: points.length });
+    const key = sha('gen', user.id, req.kind, req.kind === 'idea' ? [topic, points] : req.postId, settings);
     const free = await this.isFree(user.id, user.plan);
     const maxRepairs = this.o.maxRepairs ?? 1;
     let violations: Violation[] = [];
     const res = await this.run(user, key, provider.estimateMicro('generate') * (1 + maxRepairs), free, async () => {
-      let r = await provider.generate({ company: ctx, settings, formula: sel.formula, source, topic, variant: 0 });
+      const gin = { lore, project, points, rules, company: ctx, settings, formula: sel.formula, source, topic, variant: 0 };
+      let r = await provider.generate(gin);
       let extra = 0; let script = r.script;
-      violations = this.check(script, ctx, settings, source, idea);
+      const chk = (m: ModelScript) => this.check(m, { ctx, lore, settings, source, formula: sel.formula, idea, points });
+      violations = await chk(script);
       // Не более maxRepairs платных исправлений; бесконечных циклов нет.
       for (let i = 0; i < maxRepairs && violations.length && !provider.synthetic; i++) {
-        const again = await provider.generate({ company: ctx, settings, formula: sel.formula, source, topic, variant: 0, violations: violations.map(v => v.message) });
-        extra += r.costMicro; r = again; script = again.script; violations = this.check(script, ctx, settings, source, idea);
+        const again = await provider.generate({ ...gin, violations: violations.map(v => v.message) });
+        extra += r.costMicro; r = again; script = again.script; violations = await chk(script);
       }
       const doc = this.buildDoc(script, { formula: sel.formula, settings, source });
       doc.warnings = violations.map(v => v.message);
@@ -195,7 +226,7 @@ export class ScriptService {
           const [s] = await q.query<{ id: number }>(
             `INSERT INTO scripts (user_id, kind, post_id, topic, source, settings, formula_id, formula_version, used_formulas)
              VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb) RETURNING id::int AS id`,
-            [user.id, req.kind, req.kind === 'idea' ? null : req.postId, topic, JSON.stringify(source), JSON.stringify(settings), sel.formula.id, sel.formula.version, JSON.stringify([sel.formula.id])]);
+            [user.id, req.kind, req.kind === 'idea' ? null : req.postId, topic, JSON.stringify({ ...source, points, projectId: project?.id }), JSON.stringify(settings), sel.formula.id, sel.formula.version, JSON.stringify([sel.formula.id])]);
           await q.query('INSERT INTO script_versions (script_id, n, kind, content, provider, model, prompt_version, synthetic, cost_micro) VALUES ($1,1,$2,$3::jsonb,$4,$5,$6,$7,$8)',
             [s.id, 'generate', JSON.stringify(doc), provider.name, provider.model, provider.promptVersion, provider.synthetic, Math.round(r.costMicro + extra)]);
           if (req.kind !== 'idea') await q.query("UPDATE script_requests SET status = 'generated' WHERE user_id = $1 AND post_id = $2", [user.id, req.postId]);
@@ -223,13 +254,15 @@ export class ScriptService {
     const provider = this.provider!;
     const cur = await this.get(user.id, scriptId);
     if (!cur) return { kind: 'input', message: 'Сценарий не найден.' };
-    const profile = await getProfile(this.db, user.id);
-    const ctx = ScriptService.context(profile);
+    const { lore, ctx, rules } = await this.loadCtx(user);
     const formula = (await getFormula(this.db, cur.row.formula_id, cur.row.formula_version)) ?? (await loadActive(this.db)).find(f => f.id === cur.row.formula_id);
     if (!formula) return { kind: 'error', message: 'Формула сценария недоступна.' };
     const baseSettings = cur.row.settings as ScriptSettings & { goal: Goal };
-    const source = cur.row.source as SourceMaterial;
-    const idea = cur.row.kind === 'idea' ? cur.row.topic : undefined;
+    const srcFull = cur.row.source as SourceMaterial & { points?: Point[]; projectId?: string };
+    const source = srcFull as SourceMaterial;
+    const points = srcFull.points ?? [];
+    const project = lore.projects.find(p => p.id === srcFull.projectId && p.confirmed);
+    const idea = cur.row.kind === 'idea' ? [cur.row.topic, ...points.flatMap(p => [p.motive, p.decision])].join(' ') : undefined;
     const key = sha('refine', user.id, scriptId, cur.version, arg);
     const nextN = cur.version + 1;
     const kindForEstimate = arg.kind === 'duration' || arg.kind === 'variant' ? 'generate' : arg.kind;
@@ -238,23 +271,23 @@ export class ScriptService {
     const res = await this.run(user, key, provider.estimateMicro(kindForEstimate) * 2, free, async () => {
       let doc: ScriptDoc; let newFormula = formula; let settings = baseSettings; let cost = 0; let units = 0; let used = cur.row.used_formulas as string[];
       if (arg.kind === 'hook' || arg.kind === 'simpler' || arg.kind === 'selling') {
-        const r = await provider.refine({ doc: cur.doc, kind: arg.kind, company: ctx, formula, variant: nextN });
+        const r = await provider.refine({ doc: cur.doc, kind: arg.kind, company: ctx, formula, variant: nextN, lore });
         cost = r.costMicro; units = r.units;
         // Меняем только затронутые части; остальные поля сохраняются как были.
         const merged: ModelScript = { ...pick(cur.doc), ...r.patch };
         doc = { ...cur.doc, ...merged, ...this.rebuilt(merged), warnings: [] };
-        violations = this.check(merged, ctx, settings, source, idea);
+        violations = await this.check(merged, { ctx, lore, settings, source, formula, idea, points });
         doc.warnings = violations.map(v => v.message);
       } else {
         if (arg.kind === 'duration') settings = { ...baseSettings, duration: arg.duration };
         if (arg.kind === 'variant') {
           used = [...used];
-          newFormula = selectFormula(await loadActive(this.db), { topic: cur.row.topic, text: source.text, niche: ctx.niche, goal: settings.goal, format: settings.format, exclude: used, variant: nextN }).formula;
+          newFormula = selectFormula(await loadActive(this.db), { topic: cur.row.topic, text: source.text, niche: ctx.niche, goal: settings.goal, format: settings.format, exclude: used, variant: nextN, hasProject: Boolean(project), pointsCount: points.length }).formula;
           used.push(newFormula.id);
         }
-        const r = await provider.generate({ company: ctx, settings, formula: newFormula, source, topic: cur.row.topic, variant: arg.kind === 'variant' ? nextN : 0 });
+        const r = await provider.generate({ lore, project, points, rules, company: ctx, settings, formula: newFormula, source, topic: cur.row.topic, variant: arg.kind === 'variant' ? nextN : 0 });
         cost = r.costMicro; units = r.units;
-        violations = this.check(r.script, ctx, settings, source, idea);
+        violations = await this.check(r.script, { ctx, lore, settings, source, formula: newFormula, idea, points });
         doc = this.buildDoc(r.script, { formula: newFormula, settings, source });
         doc.warnings = violations.map(v => v.message);
       }
@@ -306,6 +339,27 @@ export class ScriptService {
       `INSERT INTO script_feedback (script_id, version, user_id, reason, formula_id, formula_version, prompt_version, model, synthetic) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (script_id, version, user_id) DO UPDATE SET reason = EXCLUDED.reason, created_at = now()`,
       [scriptId, s.version, userId, reason, s.doc.formulaId, s.doc.formulaVersion, s.promptVersion, s.model, s.synthetic]);
+    return true;
+  }
+  /** Оценка сценария по девяти критериям: автоматическая (правила + эвристики) сохраняется как evaluator='auto'. */
+  async evaluate(user: User, scriptId: number): Promise<Scores | null> {
+    const cur = await this.get(user.id, scriptId);
+    if (!cur) return null;
+    const { lore, ctx } = await this.loadCtx(user);
+    const formula = await getFormula(this.db, cur.row.formula_id, cur.row.formula_version);
+    const src = cur.row.source as SourceMaterial & { points?: Point[] };
+    const idea = cur.row.kind === 'idea' ? [cur.row.topic, ...(src.points ?? []).flatMap(p => [p.motive, p.decision])].join(' ') : undefined;
+    const violations = await this.check(cur.doc, { ctx, lore, settings: cur.row.settings, source: src, formula: formula ?? ({} as Formula), idea, points: src.points });
+    const scores = autoScores(cur.doc, violations, lore);
+    await this.db.query("INSERT INTO script_evaluations (script_id, version, evaluator, scores) VALUES ($1,$2,'auto',$3::jsonb) ON CONFLICT (script_id, version, evaluator) DO UPDATE SET scores = EXCLUDED.scores, created_at = now()", [scriptId, cur.version, JSON.stringify(scores)]);
+    return scores;
+  }
+  /** Оценка редактором: числа 1–5 по критериям; хранится отдельно от автоматической. */
+  async evaluateHuman(userId: number, scriptId: number, evaluator: string, scores: Partial<Record<(typeof CRITERIA)[number], number>>, notes?: string) {
+    const cur = await this.get(userId, scriptId);
+    if (!cur) return false;
+    const full = Object.fromEntries(CRITERIA.filter(c => scores[c] !== undefined).map(c => [c, { score: Math.min(5, Math.max(1, Math.round(scores[c]!))), method: 'human' }]));
+    await this.db.query("INSERT INTO script_evaluations (script_id, version, evaluator, scores, notes) VALUES ($1,$2,$3,$4::jsonb,$5) ON CONFLICT (script_id, version, evaluator) DO UPDATE SET scores = EXCLUDED.scores, notes = EXCLUDED.notes, created_at = now()", [scriptId, cur.version, `human:${evaluator}`.slice(0, 60), JSON.stringify(full), notes ?? null]);
     return true;
   }
   /** Сверка после сбоев: зависшие задания и резервы переходят в «неподтверждено» и остаются в бюджете по оценке. */
