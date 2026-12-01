@@ -7,6 +7,7 @@ export class LimitError extends Error {
 /** Платное/лимитируемое действие → ключ лимита подписки. */
 export const ACTION_LIMITS: Record<string, { key: string; period: 'day' | 'month' }> = {
   site_analysis: { key: 'site_analyses_per_day', period: 'day' },
+  top_reels_view: { key: 'top_reels_views_per_day', period: 'day' },
   // Следующие этапы: top_reels → top_reels_views_per_day, script → scripts_per_month, reel_analysis → reel_analyses_per_month.
 };
 

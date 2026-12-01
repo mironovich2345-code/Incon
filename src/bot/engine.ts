@@ -7,6 +7,8 @@ import { parsePublicUrl, FetchBlockedError } from '../site/safeFetch.js';
 import type { Knowledge } from '../site/types.js';
 import { casDialog, eraseUser, getDialog, getProfile, patchProfile, setDialog, upsertUser, type Profile, type User } from '../store.js';
 import { GOALS, knowledgeText, profileText } from './texts.js';
+import { CompetitorService, parseInstagram } from '../trendsee/competitors.js';
+import { DigestService, UNAVAILABLE_TEXT, moscow } from '../trendsee/digest.js';
 
 export interface Incoming {
   updateId: number; tgUserId: number; chatId: number; username?: string; firstName?: string;
@@ -19,14 +21,13 @@ export interface SiteAnalyzerPort {
   estimateMicro(): number;
   analyze(input: { rawUrl: string; company: string; niche: string; subniche: string }): Promise<SiteAnalysis>;
 }
-export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number }
+export interface EngineDeps { db: Db; analyzer: SiteAnalyzerPort; globalDailyCapMicro: number; now?: () => number; digest: DigestService; competitors: CompetitorService }
 
 const ANALYSIS_STALE_MS = 120_000;
 const b = (step: string, action: string, text: string): Button => ({ text, data: `${step}|${action}` });
 const clean = (s: string, max: number) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max);
 
 const LOCKED: Record<string, { title: string; text: string }> = {
-  top: { title: '🔥 Топ-10 Reels', text: 'Раздел «Топ-10 Reels» пока недоступен. Он появится после подключения источника трендов (следующий этап). Мы не показываем тестовые данные вместо реальных.' },
   create: { title: '✍️ Создать сценарий', text: 'Создание сценариев пока недоступно: оно появится вместе с подбором трендов. Профиль вашей компании уже сохранён и будет использован.' },
   review: { title: '🎬 Разобрать Reels', text: 'Разбор Reels пока недоступен. Он появится после подключения транскрибации и анализа роликов (следующие этапы).' },
   scripts: { title: '📚 Мои сценарии', text: 'Сценариев пока нет: создание сценариев появится на следующем этапе.' },
@@ -81,6 +82,7 @@ export class BotEngine {
     if (e.callback !== undefined) {
       const [step, action = ''] = e.callback.split('|');
       if (step === 'resume') return this.render(user, dialog.step, dialog.data);
+      if (step === 'reel') return this.onReel(user, action);
       if (step !== dialog.step) {
         return [{ text: 'Эта кнопка уже неактуальна.' }, ...await this.render(user, dialog.step, dialog.data)];
       }
@@ -146,6 +148,14 @@ export class BotEngine {
           [b('edit', 'back', '⬅️ Назад')],
         ] }];
       case 'menu': return this.menu();
+      case 'comp': return this.compList(user);
+      case 'comp_add':
+        return [{ text: 'Пришлите ссылку на публичный Instagram-аккаунт конкурента (instagram.com/имя или @имя).', buttons: [[b('comp_add', 'cancel', 'Отмена')]] }];
+      case 'comp_view': return this.compView(user, profile, data);
+      case 'settings': return this.settingsScreen(user);
+      case 'settings_time':
+        return [{ text: 'Во сколько присылать ежедневную подборку (по Москве)? Выберите время или напишите его в формате ЧЧ:ММ.',
+          buttons: [['07:00', '08:00', '09:00'].map(t => b('settings_time', `t:${t}`, t)), ['10:00', '11:00', '12:00'].map(t => b('settings_time', `t:${t}`, t)), [b('settings_time', 'cancel', 'Отмена')]] }];
       case 'delete_confirm':
         return [{ text: 'Удалить профиль компании и все ваши данные? Это необратимо.', buttons: [[b('delete_confirm', 'yes', '🗑 Да, удалить')], [b('delete_confirm', 'no', 'Отмена')]] }];
       default: return this.go(user, 'niche', {});
@@ -155,7 +165,7 @@ export class BotEngine {
   private menu(): Reply[] {
     const lock = (id: string) => b('menu', id, `${LOCKED[id].title} 🔒`);
     return [{ text: 'Главное меню. Значком 🔒 отмечены разделы, которые появятся на следующих этапах.', buttons: [
-      [lock('top')], [lock('create')], [lock('review')],
+      [b('menu', 'top', '🔥 Топ-10 Reels')], [lock('create')], [lock('review')],
       [b('menu', 'competitors', '👥 Мои конкуренты')], [lock('scripts')],
       [b('menu', 'company', '🏢 Моя компания')], [b('menu', 'sub', '💳 Подписка')], [b('menu', 'settings', '⚙️ Настройки')],
     ] }];
@@ -207,8 +217,12 @@ export class BotEngine {
           return [{ text: 'Предположения ИИ убраны из профиля.' }, ...await this.go(user, 'confirm', {})];
         }
         if (action === 'ok') {
+          const first = profile.status !== 'confirmed';
           await patchProfile(db, user.id, { status: 'confirmed' });
-          return [{ text: profile.status === 'confirmed' ? '' : '🎉 Профиль сохранён. Он будет основой для всех сценариев.' }, ...await this.go(user, 'menu', {})].filter(r => r.text);
+          if (!first) return this.go(user, 'menu', {});
+          const fresh = await getProfile(db, user.id);
+          const digest = await this.deps.digest.current(user.id, fresh, 'first');
+          return [{ text: '🎉 Профиль сохранён. Он будет основой для всех сценариев. Подбираю первую подборку Reels…' }, ...digest, ...await this.go(user, 'menu', {})];
         }
         return this.render(user, step, data);
       case 'edit': {
@@ -218,6 +232,41 @@ export class BotEngine {
         return this.go(user, target[action], { returnTo: 'confirm' });
       }
       case 'menu': return this.onMenu(user, profile, action);
+      case 'comp': {
+        if (action === 'home') return this.go(user, 'menu', {});
+        if (action === 'add') return this.go(user, 'comp_add', {});
+        const m = /^([vd]):(\d+)$/.exec(action);
+        if (!m) return this.render(user, step, data);
+        const row = await this.deps.competitors.get(user.id, Number(m[2]));
+        if (!row) return [{ text: 'Этого аккаунта уже нет в списке.' }, ...await this.go(user, 'comp', {})];
+        if (m[1] === 'd') {
+          await this.deps.competitors.remove(user.id, row.id);
+          return [{ text: `@${row.username} удалён из вашего списка.` }, ...await this.go(user, 'comp', {})];
+        }
+        return this.go(user, 'comp_view', { id: row.id, sort: 'views' });
+      }
+      case 'comp_add': return this.go(user, 'comp', {});
+      case 'comp_view': {
+        if (action === 'back') return this.go(user, 'comp', {});
+        const m = /^sort:(views|date)$/.exec(action);
+        return m ? this.go(user, 'comp_view', { ...data, sort: m[1] }) : this.render(user, step, data);
+      }
+      case 'settings': {
+        if (action === 'home') return this.go(user, 'menu', {});
+        if (action === 'toggle') {
+          await db.query('UPDATE user_settings SET daily_enabled = NOT daily_enabled WHERE user_id = $1', [user.id]);
+          return this.go(user, 'settings', {});
+        }
+        if (action === 'time') return this.go(user, 'settings_time', {});
+        if (action === 'redo') { await patchProfile(db, user.id, { status: 'draft' }); return this.go(user, 'niche', {}); }
+        if (action === 'delete') return this.go(user, 'delete_confirm', {});
+        return this.render(user, step, data);
+      }
+      case 'settings_time': {
+        const m = /^t:(\d{2}:\d{2})$/.exec(action);
+        if (m) return this.setTime(user, m[1]);
+        return this.go(user, 'settings', {});
+      }
       case 'delete_confirm':
         if (action === 'yes') {
           await eraseUser(db, user.id);
@@ -235,23 +284,14 @@ export class BotEngine {
     switch (action) {
       case 'home': return this.menu();
       case 'company': return this.go(user, 'confirm', {});
-      case 'competitors': {
-        const list = profile.competitors.length ? profile.competitors.map(c => `• ${c}`).join('\n') : 'Список пока пуст.';
-        return [{ text: `👥 Мои конкуренты\n${list}\n\nАвтоматический мониторинг публикаций конкурентов пока недоступен — он появится после подключения источника данных.`,
-          buttons: [[b('menu', 'competitors_edit', '✏️ Изменить список')], ...back] }];
-      }
-      case 'competitors_edit': return this.go(user, 'competitors', { returnTo: 'menu' });
+      case 'top': return [...await this.openTop(user, profile), ...this.menu()];
+      case 'competitors': return this.go(user, 'comp', {});
       case 'sub': {
         const limits = await getLimits(db, user.plan);
         const [{ n }] = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM usage_ledger WHERE user_id = $1 AND action = 'site_analysis' AND created_at >= date_trunc('day', now())", [user.id]);
         return [{ text: `💳 Подписка\nТариф: ${user.plan === 'trial' ? 'пробный' : user.plan}\nОплата пока не подключена: платные тарифы появятся позже.\n\nЛимиты тарифа:\n• Анализов сайта в сутки: ${limits.site_analyses_per_day ?? '—'} (использовано сегодня: ${n})\n• Конкурентов в профиле: ${limits.competitors_max ?? '—'}\n• Сценариев в месяц: ${limits.scripts_per_month ?? '—'} (с этапа 2)\n• Разборов Reels в месяц: ${limits.reel_analyses_per_month ?? '—'} (с этапа 2)`, buttons: back }];
       }
-      case 'settings':
-        return [{ text: '⚙️ Настройки', buttons: [[b('menu', 'redo', '🔁 Пройти онбординг заново')], [b('menu', 'delete', '🗑 Удалить мои данные')], ...back] }];
-      case 'redo':
-        await patchProfile(db, user.id, { status: 'draft' });
-        return this.go(user, 'niche', {});
-      case 'delete': return this.go(user, 'delete_confirm', {});
+      case 'settings': return this.go(user, 'settings', {});
       default: return this.menu();
     }
   }
@@ -301,12 +341,94 @@ export class BotEngine {
         const max = limits.competitors_max ?? 5;
         const all = [...new Set(text.split(/[\n,;]+/).map(s => clean(s, 100)).filter(s => s.length >= 2))];
         await patchProfile(db, user.id, { competitors: all.slice(0, max) });
+        for (const item of all.slice(0, max)) if (parseInstagram(item)) await this.deps.competitors.addPending(user, item);
         const note = all.length > max ? [{ text: `Сохранил первых ${max}: столько позволяет ваш тариф.` }] : [];
         return [...note, ...await this.advance(user, data, 'confirm')];
+      }
+      case 'comp_add': {
+        const res = await this.deps.competitors.add(user, text);
+        if (!res.ok) return [{ text: res.message }];
+        return [...(res.note ? [{ text: res.note }] : [{ text: `@${res.row.username} добавлен.` }]), ...await this.go(user, 'comp', {})];
+      }
+      case 'settings_time': {
+        const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
+        if (!m) return [{ text: 'Не понял время. Напишите, например, 09:00.' }];
+        return this.setTime(user, `${m[1].padStart(2, '0')}:${m[2]}`);
       }
       case 'analyzing': return this.analysisStatus(user, { step, data });
       default: return [{ text: 'Выберите вариант кнопкой под сообщением.' }, ...await this.render(user, step, data)];
     }
+  }
+
+  // ---------- тренды, конкуренты, настройки ----------
+  private async openTop(user: User, profile: Profile): Promise<Reply[]> {
+    try {
+      const id = await reserve(this.deps.db, { userId: user.id, action: 'top_reels_view', provider: 'trendsee', estimateMicro: 0, globalDailyCapMicro: this.deps.globalDailyCapMicro });
+      await settle(this.deps.db, id, 0);
+    } catch (error) {
+      if (error instanceof LimitError) return [{ text: error.userMessage }];
+      throw error;
+    }
+    return this.deps.digest.current(user.id, profile, 'manual');
+  }
+
+  private async compList(user: User): Promise<Reply[]> {
+    const rows = await this.deps.competitors.list(user.id);
+    const max = (await getLimits(this.deps.db, user.plan)).competitors_max ?? 5;
+    const lines = rows.length ? rows.map(r => `• @${r.username}${r.note ? ` — ${r.note}` : ''}`).join('\n') : 'Список пока пуст.';
+    return [{ text: `👥 Мои конкуренты (${rows.length} из ${max})\n${lines}\n\nОткройте аккаунт, чтобы увидеть его самые успешные публикации.`, buttons: [
+      ...rows.map(r => [b('comp', `v:${r.id}`, `📊 @${r.username}`), b('comp', `d:${r.id}`, '🗑 Убрать')]),
+      ...(rows.length < max ? [[b('comp', 'add', '➕ Добавить аккаунт')]] : []),
+      [b('comp', 'home', '⬅️ В меню')],
+    ] }];
+  }
+
+  private async compView(user: User, profile: Profile, data: Record<string, any>): Promise<Reply[]> {
+    const row = await this.deps.competitors.get(user.id, Number(data.id));
+    if (!row) return this.go(user, 'comp', {});
+    const sort: 'views' | 'date' = data.sort === 'date' ? 'date' : 'views';
+    const res = await this.deps.competitors.top(user, profile, row, sort);
+    return [...res.replies, { text: 'Выберите действие:', buttons: [[b('comp_view', 'sort:views', `${sort === 'views' ? '✓ ' : ''}По просмотрам`), b('comp_view', 'sort:date', `${sort === 'date' ? '✓ ' : ''}По дате`)], [b('comp_view', 'back', '⬅️ К списку')]] }];
+  }
+
+  private async settingsScreen(user: User): Promise<Reply[]> {
+    const [s] = await this.deps.db.query<{ daily_enabled: boolean; daily_time: string }>('SELECT daily_enabled, daily_time FROM user_settings WHERE user_id = $1', [user.id]);
+    const on = s?.daily_enabled ?? true;
+    return [{ text: `⚙️ Настройки\nЕжедневная подборка: ${on ? `включена, ${s?.daily_time ?? '09:00'} по Москве` : 'выключена'}`, buttons: [
+      [b('settings', 'toggle', on ? '🔕 Выключить рассылку' : '🔔 Включить рассылку')], [b('settings', 'time', '🕘 Изменить время')],
+      [b('settings', 'redo', '🔁 Пройти онбординг заново')], [b('settings', 'delete', '🗑 Удалить мои данные')], [b('settings', 'home', '⬅️ В меню')],
+    ] }];
+  }
+
+  private async setTime(user: User, hm: string): Promise<Reply[]> {
+    const { db } = this.deps;
+    await db.query('UPDATE user_settings SET daily_time = $2, daily_enabled = true WHERE user_id = $1', [user.id, hm]);
+    const today = moscow((this.deps.now ?? Date.now)());
+    // Если новое время уже прошло, сегодняшнюю подборку не шлём «задним числом».
+    if (hm <= today.hm) await db.query("INSERT INTO digest_deliveries (user_id, local_date, kind, status) VALUES ($1,$2,'daily','skipped') ON CONFLICT DO NOTHING", [user.id, today.date]);
+    return [{ text: `Готово: подборка будет приходить в ${hm} по Москве.` }, ...await this.go(user, 'settings', {})];
+  }
+
+  private async onReel(user: User, action: string): Promise<Reply[]> {
+    const m = /^mk:(\d+)$/.exec(action);
+    if (!m) return [{ text: 'Кнопка недействительна.' }];
+    const { db, digest } = this.deps;
+    const id = Number(m[1]);
+    // Передать можно только ролик, который этому пользователю показывали (подборка или аккаунт из его списка).
+    const [post] = await db.query<{ id: number; account: string | null; shown: boolean; competitor: boolean }>(
+      `SELECT p.id::int AS id, p.account,
+         EXISTS (SELECT 1 FROM digest_items d WHERE d.user_id = $1 AND d.post_id = p.id) AS shown,
+         EXISTS (SELECT 1 FROM competitors c WHERE c.user_id = $1 AND c.username = p.account) AS competitor
+       FROM trend_posts p WHERE p.id = $2`, [user.id, id]);
+    if (!post || !(post.shown || post.competitor)) return [{ text: 'Этот ролик недоступен для вашего профиля.' }];
+    const profile = await getProfile(db, user.id);
+    const [full] = await digest.trends.postsByIds([id]);
+    await db.query(
+      `INSERT INTO script_requests (user_id, post_id, source, context) VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT (user_id, post_id) DO NOTHING`,
+      [user.id, id, post.competitor && !post.shown ? 'competitor' : 'trend', JSON.stringify({
+        company: profile.company_name, niche: profile.niche, subniche: profile.subniche, goals: profile.goals,
+        services: profile.knowledge.facts.filter(f => f.category === 'services').map(f => f.text).slice(0, 8), post: full })]);
+    return [{ text: '✍️ Ролик сохранён вместе с контекстом вашей компании. Генерация сценариев появится на следующем этапе (RS-03) — сейчас сценарий создать нельзя. Как только модуль будет подключён, этот ролик будет первым в очереди.' }];
   }
 
   // ---------- анализ сайта ----------

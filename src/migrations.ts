@@ -104,6 +104,97 @@ INSERT INTO plan_limits (plan, key, value) VALUES
 ON CONFLICT DO NOTHING;
 `,
   },
+  {
+    id: 3,
+    sql: `
+ALTER TABLE trend_cache ADD COLUMN query_text text;
+ALTER TABLE trend_cache ADD COLUMN mode text NOT NULL DEFAULT 'mock';
+ALTER TABLE trend_cache ADD COLUMN credits integer NOT NULL DEFAULT 0;
+ALTER TABLE trend_cache ADD COLUMN hits integer NOT NULL DEFAULT 0;
+ALTER TABLE trend_cache ADD COLUMN retry_after timestamptz;
+CREATE TABLE trend_posts (
+  id bigserial PRIMARY KEY,
+  provider_post_id bigint NOT NULL,
+  mode text NOT NULL,
+  url text, account text, caption text, taken_at timestamptz,
+  views integer, likes integer, comments integer, subscribers integer,
+  evidence_reason text,
+  fetched_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (mode, provider_post_id)
+);
+CREATE TABLE trendsee_ops (
+  id bigserial PRIMARY KEY,
+  kind text NOT NULL,
+  op text NOT NULL,
+  mode text NOT NULL,
+  user_id bigint,
+  cache_key text,
+  idem_key text,
+  status text NOT NULL DEFAULT 'reserved',
+  credits_quoted integer NOT NULL DEFAULT 0,
+  credits integer NOT NULL DEFAULT 0,
+  http_status integer,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX trendsee_ops_at ON trendsee_ops (created_at);
+CREATE UNIQUE INDEX trendsee_ops_idem ON trendsee_ops (idem_key) WHERE idem_key IS NOT NULL AND kind = 'api' AND status IN ('reserved','done');
+CREATE TABLE provider_state (
+  key text PRIMARY KEY, value jsonb NOT NULL DEFAULT '{}'::jsonb, until timestamptz
+);
+CREATE TABLE provider_bloggers (
+  username text PRIMARY KEY,
+  provider_blogger_id bigint NOT NULL,
+  mode text NOT NULL,
+  subscribers integer,
+  connected_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE competitors (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  username text NOT NULL,
+  url text NOT NULL,
+  status text NOT NULL DEFAULT 'pending',
+  note text,
+  added_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, username)
+);
+CREATE TABLE user_settings (
+  user_id bigint PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  daily_enabled boolean NOT NULL DEFAULT true,
+  daily_time text NOT NULL DEFAULT '09:00'
+);
+CREATE TABLE digest_deliveries (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  local_date date NOT NULL,
+  kind text NOT NULL DEFAULT 'daily',
+  status text NOT NULL DEFAULT 'claimed',
+  attempts integer NOT NULL DEFAULT 1,
+  items jsonb,
+  claimed_at timestamptz NOT NULL DEFAULT now(),
+  sent_at timestamptz,
+  UNIQUE (user_id, local_date)
+);
+CREATE TABLE digest_items (
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  post_id bigint NOT NULL REFERENCES trend_posts(id),
+  digest_id bigint,
+  shown_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, post_id)
+);
+CREATE TABLE script_requests (
+  id bigserial PRIMARY KEY,
+  user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  post_id bigint NOT NULL REFERENCES trend_posts(id),
+  source text NOT NULL,
+  status text NOT NULL DEFAULT 'waiting_rs03',
+  context jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, post_id)
+);
+UPDATE plan_limits SET value = 5 WHERE key = 'competitors_max';
+`,
+  },
 ];
 
 export async function migrate(db: Db) {

@@ -1,4 +1,7 @@
-import { BotEngine, type Incoming, type Reply } from '../src/bot/engine.js';
+import type { Incoming, Reply } from '../src/bot/engine.js';
+import { buildServices } from '../src/app.js';
+import { MockTrendsee, type TrendseeAdapter } from '../src/trendsee/adapter.js';
+import { defaultTrendseeConfig, type TrendseeConfig } from '../src/trendsee/service.js';
 import { openDb, type Db } from '../src/db.js';
 import { migrate } from '../src/migrations.js';
 import { OfflineProvider } from '../src/providers/offline.js';
@@ -37,19 +40,21 @@ export const SITE = {
   'https://stroydom.ru/catalog': { body: '<html><title>Каталог</title><body>Каталог</body></html>' },
 } satisfies Record<string, FakePage>;
 
-export async function makeEnv(opts: { pages?: Record<string, FakePage>; llm?: LlmProvider; now?: () => number; cap?: number } = {}) {
-  const db: Db = await openDb('pglite:memory');
+export async function makeEnv(opts: { pages?: Record<string, FakePage>; llm?: LlmProvider; now?: () => number; cap?: number; adapter?: TrendseeAdapter | null; trendsee?: Partial<TrendseeConfig>; db?: Db } = {}) {
+  const db: Db = opts.db ?? await openDb('pglite:memory');
   await migrate(db);
   const requested: string[] = [];
   const fetcher = new SafeFetcher({ deps: fakeDeps(opts.pages ?? SITE, requested) });
   const analyzer = new SiteAnalyzer(fetcher, opts.llm ?? new OfflineProvider());
-  const engine = new BotEngine({ db, analyzer, globalDailyCapMicro: opts.cap ?? 5_000_000, now: opts.now });
+  const adapter = opts.adapter === undefined ? new MockTrendsee({ now: opts.now }) : opts.adapter;
+  const services = buildServices({ db, analyzer, adapter, trendsee: { ...defaultTrendseeConfig, ...opts.trendsee }, globalDailyCapMicro: opts.cap ?? 5_000_000, now: opts.now });
+  const engine = services.engine;
   let seq = 1000;
   const send = async (tg: number, input: { text?: string; cb?: string; updateId?: number }): Promise<Reply[]> =>
     engine.handle({ updateId: input.updateId ?? ++seq, tgUserId: tg, chatId: tg, firstName: `u${tg}`, text: input.text, callback: input.cb } as Incoming);
   const all = (r: Reply[]) => r.map(x => x.text).join('\n');
   const state = async (tg: number) => (await db.query<{ step: string }>('SELECT step FROM dialog_state d JOIN users u ON u.id = d.user_id WHERE u.tg_id = $1', [tg]))[0]?.step;
-  return { db, engine, send, all, state, requested, analyzer };
+  return { db, engine, send, all, state, requested, analyzer, adapter, services };
 }
 export type Env = Awaited<ReturnType<typeof makeEnv>>;
 

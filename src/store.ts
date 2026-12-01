@@ -16,6 +16,7 @@ export async function upsertUser(db: Db, e: { tgUserId: number; chatId: number; 
      RETURNING id::int AS id, tg_id::float8 AS tg_id, chat_id::float8 AS chat_id, plan`,
     [e.tgUserId, e.chatId, e.username ?? null, e.firstName ?? null]);
   await db.query('INSERT INTO profiles (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [u.id]);
+  await db.query('INSERT INTO user_settings (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [u.id]);
   await db.query("INSERT INTO dialog_state (user_id, step) VALUES ($1,'niche') ON CONFLICT DO NOTHING", [u.id]);
   return u;
 }
@@ -65,6 +66,7 @@ export async function eraseUser(db: Db, userId: number) {
   await db.tx(async q => {
     await q.query('UPDATE usage_ledger SET user_id = NULL WHERE user_id = $1', [userId]);
     await q.query('UPDATE error_log SET user_id = NULL WHERE user_id = $1', [userId]);
+    await q.query('UPDATE trendsee_ops SET user_id = NULL WHERE user_id = $1', [userId]);
     await q.query('DELETE FROM users WHERE id = $1', [userId]);
   });
 }

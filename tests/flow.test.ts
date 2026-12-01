@@ -104,13 +104,14 @@ test('редактирование профиля: смена названия �
   await env.send(5, { cb: 'confirm|ok' });
   const again = await env.send(5, { text: '/start' });
   assert.equal(again[0].buttons!.length, 8);
+  void 0;
 });
 
 test('восстановление незавершённого онбординга после «перезапуска» (новый движок, та же база)', async () => {
   const env = await makeEnv();
   await env.send(6, { text: '/start' }); await env.send(6, { cb: 'niche|n:build' }); await env.send(6, { cb: 'subniche|s:roof' });
-  const { BotEngine } = await import('../src/bot/engine.js');
-  const fresh = new BotEngine({ db: env.db, analyzer: env.analyzer, globalDailyCapMicro: 1e9 });
+  const { buildServices } = await import('../src/app.js');
+  const fresh = buildServices({ db: env.db, analyzer: env.analyzer, adapter: env.adapter, trendsee: env.services.trends.cfg, globalDailyCapMicro: 1e9 }).engine;
   const r = await fresh.handle({ updateId: 5000, tgUserId: 6, chatId: 6, text: '/start' });
   assert.match(env.all(r), /С возвращением/);
   assert.match(env.all(r), /Как называется ваша компания/);
@@ -146,8 +147,8 @@ test('защита от повторов: то же обновление и дв
   await env.send(21, { text: 'down.ru' });
   const count = async () => (await env.db.query<any>("SELECT count(*)::int n FROM usage_ledger WHERE user_id=(SELECT id FROM users WHERE tg_id=21)"))[0].n;
   const before = await count();
-  const { BotEngine } = await import('../src/bot/engine.js');
-  const second = new BotEngine({ db: env.db, analyzer: env.analyzer, globalDailyCapMicro: 1e9 });
+  const { buildServices } = await import('../src/app.js');
+  const second = buildServices({ db: env.db, analyzer: env.analyzer, adapter: env.adapter, trendsee: env.services.trends.cfg, globalDailyCapMicro: 1e9 }).engine;
   const ev = (id: number) => ({ updateId: id, tgUserId: 21, chatId: 21, callback: 'site_failed|retry' });
   await Promise.all([env.engine.handle(ev(9001)), second.handle(ev(9002))]);
   assert.equal(await count() - before, 1);
@@ -224,9 +225,9 @@ test('будущие разделы честно помечены недосту
   const env = await makeEnv();
   await onboardWithSite(env, 70);
   await env.send(70, { cb: 'region|skip' }); await env.send(70, { cb: 'goals|skip' }); await env.send(70, { cb: 'competitors|skip' }); await env.send(70, { cb: 'confirm|ok' });
-  for (const id of ['top', 'create', 'review', 'scripts']) assert.match(env.all(await env.send(70, { cb: `menu|${id}` })), /пока недоступен|пока недоступно|Сценариев пока нет/);
+  for (const id of ['create', 'review', 'scripts']) assert.match(env.all(await env.send(70, { cb: `menu|${id}` })), /пока недоступен|пока недоступно|Сценариев пока нет/);
   assert.match(env.all(await env.send(70, { cb: 'menu|sub' })), /Оплата пока не подключена/);
-  assert.match(env.all(await env.send(70, { cb: 'menu|competitors' })), /пока недоступен/);
+  assert.match(env.all(await env.send(70, { cb: 'menu|competitors' })), /Мои конкуренты/);
 });
 
 test('удаление данных: пользователь стирается, учёт расходов обезличивается', async () => {
@@ -234,7 +235,7 @@ test('удаление данных: пользователь стирается
   await onboardWithSite(env, 80);
   await env.send(80, { cb: 'region|skip' }); await env.send(80, { cb: 'goals|skip' }); await env.send(80, { cb: 'competitors|skip' }); await env.send(80, { cb: 'confirm|ok' });
   await env.send(80, { cb: 'menu|settings' });
-  await env.send(80, { cb: 'menu|delete' });
+  await env.send(80, { cb: 'settings|delete' });
   assert.match(env.all(await env.send(80, { cb: 'delete_confirm|yes' })), /удалены/);
   assert.equal((await env.db.query('SELECT 1 FROM users')).length, 0);
   assert.equal((await env.db.query('SELECT 1 FROM profiles')).length, 0);

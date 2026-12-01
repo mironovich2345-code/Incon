@@ -12,6 +12,18 @@ const schema = z.object({
   OPENAI_PRICE_IN_USD_PER_MTOK: z.coerce.number().nonnegative().default(0.4),
   OPENAI_PRICE_OUT_USD_PER_MTOK: z.coerce.number().nonnegative().default(1.6),
   GLOBAL_DAILY_COST_MICRO_USD: z.coerce.number().int().nonnegative().default(5_000_000),
+  // Trendsee Public API. По умолчанию mock; live платный и выключен, пока явно не разрешён.
+  TRENDSEE_MODE: z.enum(['disabled', 'mock', 'live']).default('mock'),
+  TRENDSEE_API_BASE: z.string().url().optional(),
+  TRENDSEE_API_KEY: z.string().optional(),
+  TRENDSEE_ALLOW_PAID: z.enum(['true', 'false']).default('false'),
+  TRENDSEE_ALLOW_CACHE: z.enum(['true', 'false']).default('false'),
+  TRENDSEE_DAILY_CREDITS_CAP: z.coerce.number().int().nonnegative().default(400),
+  TRENDSEE_MONTHLY_CREDITS_CAP: z.coerce.number().int().nonnegative().default(10_000),
+  TRENDSEE_CACHE_TTL_HOURS: z.coerce.number().positive().default(24),
+  TRENDSEE_MIN_VIEWS: z.coerce.number().int().nonnegative().default(5000),
+  TRENDSEE_CREDIT_RUB: z.coerce.number().nonnegative().optional(),
+  SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
 });
 export type Config = z.infer<typeof schema>;
 
@@ -24,10 +36,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const config = parsed.data;
   if (config.LLM_PROVIDER === 'openai' && !config.OPENAI_API_KEY) throw new Error('LLM_PROVIDER=openai требует OPENAI_API_KEY.');
+  if (config.TRENDSEE_MODE === 'live' && (!config.TRENDSEE_API_BASE || !config.TRENDSEE_API_KEY)) throw new Error('TRENDSEE_MODE=live требует TRENDSEE_API_BASE и TRENDSEE_API_KEY.');
   return config;
 }
 
 export function secretValues(config: Config) {
-  return [config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_WEBHOOK_SECRET, config.OPENAI_API_KEY, config.DATABASE_URL]
+  return [config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_WEBHOOK_SECRET, config.OPENAI_API_KEY, config.TRENDSEE_API_KEY, config.DATABASE_URL]
     .filter((value): value is string => Boolean(value && value.length >= 8));
 }

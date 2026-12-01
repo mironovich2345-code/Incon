@@ -1,5 +1,5 @@
 import { webhookCallback } from 'grammy';
-import { BotEngine } from './bot/engine.js';
+import { buildServices, createAdapter, trendseeConfig } from './app.js';
 import { loadConfig, secretValues } from './config.js';
 import { openDb } from './db.js';
 import { createHealthServer } from './health.js';
@@ -9,7 +9,7 @@ import { OfflineProvider } from './providers/offline.js';
 import { OpenAiProvider } from './providers/openai.js';
 import { SiteAnalyzer } from './site/analyzer.js';
 import { SafeFetcher } from './site/safeFetch.js';
-import { createBot } from './telegram.js';
+import { createBot, sendReplies } from './telegram.js';
 
 async function main() {
   const config = loadConfig();
@@ -21,8 +21,10 @@ async function main() {
   const llm = config.LLM_PROVIDER === 'openai'
     ? new OpenAiProvider({ apiKey: config.OPENAI_API_KEY!, model: config.OPENAI_MODEL, priceInPerMTokUsd: config.OPENAI_PRICE_IN_USD_PER_MTOK, priceOutPerMTokUsd: config.OPENAI_PRICE_OUT_USD_PER_MTOK })
     : new OfflineProvider();
-  const engine = new BotEngine({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD });
-  const bot = createBot(config.TELEGRAM_BOT_TOKEN, engine, db);
+  const adapter = createAdapter({ mode: config.TRENDSEE_MODE, base: config.TRENDSEE_API_BASE, key: config.TRENDSEE_API_KEY });
+  const services = buildServices({ db, analyzer: new SiteAnalyzer(new SafeFetcher(), llm), adapter, trendsee: trendseeConfig(config), globalDailyCapMicro: config.GLOBAL_DAILY_COST_MICRO_USD });
+  const bot = createBot(config.TELEGRAM_BOT_TOKEN, services.engine, db);
+  const scheduler = services.scheduler(async (chatId, replies) => { await sendReplies(bot, chatId, replies); });
 
   const webhookPath = config.TELEGRAM_WEBHOOK_URL && config.TELEGRAM_WEBHOOK_SECRET ? `/telegram/${config.TELEGRAM_WEBHOOK_SECRET}` : null;
   const handler = webhookPath ? webhookCallback(bot, 'http', { secretToken: config.TELEGRAM_WEBHOOK_SECRET }) : null;
@@ -30,13 +32,14 @@ async function main() {
     if (handler && webhookPath && req.method === 'POST' && req.url === webhookPath) { await handler(req, res); return true; }
     return false;
   });
-  server.listen(config.PORT, () => console.log(JSON.stringify({ level: 'info', msg: 'listening', port: config.PORT, llm: llm.name, mode: webhookPath ? 'webhook' : 'polling' })));
+  server.listen(config.PORT, () => console.log(JSON.stringify({ level: 'info', msg: 'listening', port: config.PORT, llm: llm.name, trendsee: config.TRENDSEE_MODE, mode: webhookPath ? 'webhook' : 'polling' })));
 
   await bot.init();
   if (webhookPath) await bot.api.setWebhook(`${config.TELEGRAM_WEBHOOK_URL!.replace(/\/$/, '')}${webhookPath}`, { secret_token: config.TELEGRAM_WEBHOOK_SECRET });
   else { await bot.api.deleteWebhook(); void bot.start({ drop_pending_updates: false }); }
 
-  const stop = async () => { await bot.stop().catch(() => undefined); server.close(); await db.close().catch(() => undefined); process.exit(0); };
+  if (config.SCHEDULER_ENABLED === 'true') scheduler.start();
+  const stop = async () => { scheduler.stop(); await bot.stop().catch(() => undefined); server.close(); await db.close().catch(() => undefined); process.exit(0); };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
   process.on('unhandledRejection', reason => { void logError(db, 'unhandledRejection', reason); });
